@@ -4,12 +4,8 @@ import os
 from datetime import datetime, timezone
 from typing import Optional
 
-from ensemble import (
-    COMMUNITY_WEIGHT_DEFAULT,
-    DEBATE_SPREAD_THRESHOLD,
-    EXTREMIZATION_ALPHA,
-    get_community_weight,
-)
+from ensemble import get_community_weight
+from llm_calls import COMMUNITY_WEIGHT_DEFAULT, EXTREMIZATION_ALPHA
 
 logger = logging.getLogger(__name__)
 
@@ -22,9 +18,8 @@ def log_prediction(
     prediction: float,
     community_pred: Optional[float],
     ensemble_pred: float,
-    phase2_ran: bool,
     question_type: str = "binary",
-    metadata: dict = None,
+    metadata: dict | None = None,
 ) -> None:
     os.makedirs(os.path.dirname(_POSTMORTEM_PATH), exist_ok=True)
     record = {
@@ -33,12 +28,10 @@ def log_prediction(
         "question_text": question_text[:200],
         "question_type": question_type,
         "prediction": round(prediction, 4),
-        "community_pred": round(community_pred, 4) if community_pred else None,
+        "community_pred": round(community_pred, 4) if community_pred is not None else None,
         "ensemble_pred": round(ensemble_pred, 4),
-        "phase2_ran": phase2_ran,
         "alpha": EXTREMIZATION_ALPHA,
         "community_weight": get_community_weight(question_text),
-        "debate_threshold": DEBATE_SPREAD_THRESHOLD,
         "resolution": None,
         "brier_score": None,
         **(metadata or {}),
@@ -69,9 +62,9 @@ def compute_postmortem_stats(postmortem_path: str = _POSTMORTEM_PATH) -> dict:
         return {"error": "No resolved predictions found"}
 
     brier_scores = [(r["prediction"] - r["resolution"]) ** 2 for r in records]
-    avg_brier    = sum(brier_scores) / len(brier_scores)
+    avg_brier = sum(brier_scores) / len(brier_scores)
 
-    by_type = {}
+    by_type: dict[str, list[float]] = {}
     for r in records:
         qt = r.get("question_type", "binary")
         by_type.setdefault(qt, []).append((r["prediction"] - r["resolution"]) ** 2)
@@ -81,12 +74,11 @@ def compute_postmortem_stats(postmortem_path: str = _POSTMORTEM_PATH) -> dict:
         (r["community_pred"] - r["resolution"]) ** 2
         for r in records if r.get("community_pred") is not None
     ]
-    avg_community_brier = sum(community_brier) / len(community_brier) if community_brier else None
+    avg_community_brier = (
+        sum(community_brier) / len(community_brier) if community_brier else None
+    )
 
-    p2_yes = [bs for r, bs in zip(records, brier_scores) if r.get("phase2_ran")]
-    p2_no  = [bs for r, bs in zip(records, brier_scores) if not r.get("phase2_ran")]
-
-    bins = {}
+    bins: dict[float, list[float]] = {}
     for r in records:
         bin_key = round(r["prediction"] * 10) / 10
         bins.setdefault(bin_key, []).append(r["resolution"])
@@ -103,14 +95,8 @@ def compute_postmortem_stats(postmortem_path: str = _POSTMORTEM_PATH) -> dict:
                 f"Consider increasing COMMUNITY_WEIGHT_DEFAULT above {COMMUNITY_WEIGHT_DEFAULT}."
             )
         elif avg_brier < avg_community_brier * 0.95:
-            recommendations.append("Bot outperforming community — current community weight may be too high.")
-    if p2_yes and p2_no:
-        p2_yes_avg = sum(p2_yes) / len(p2_yes)
-        p2_no_avg  = sum(p2_no)  / len(p2_no)
-        if p2_yes_avg > p2_no_avg * 1.1:
             recommendations.append(
-                f"Phase 2 Brier ({p2_yes_avg:.4f}) worse than Phase 1-only ({p2_no_avg:.4f}). "
-                f"Consider raising DEBATE_SPREAD_THRESHOLD."
+                "Bot outperforming community — current community weight may be too high."
             )
 
     return {
@@ -118,8 +104,6 @@ def compute_postmortem_stats(postmortem_path: str = _POSTMORTEM_PATH) -> dict:
         "avg_brier": round(avg_brier, 4),
         "brier_by_type": brier_by_type,
         "avg_community_brier": round(avg_community_brier, 4) if avg_community_brier else None,
-        "phase2_brier": round(sum(p2_yes) / len(p2_yes), 4) if p2_yes else None,
-        "no_phase2_brier": round(sum(p2_no) / len(p2_no), 4) if p2_no else None,
         "calibration_bins": calibration,
         "recommendations": recommendations,
     }
