@@ -215,5 +215,19 @@ if __name__ == "__main__":
             danbot.forecast_questions(questions, return_exceptions=True)
         )
 
-    danbot.log_report_summary(forecast_reports)
+    ok = [r for r in forecast_reports if not isinstance(r, BaseException)]
+    failed = [r for r in forecast_reports if isinstance(r, BaseException)]
+    logger.info(
+        f"Forecasts complete: {len(ok)} ok, {len(failed)} failed "
+        f"(models={list(ENSEMBLE_MODELS.keys())})"
+    )
+    for report in ok:
+        reasoning = getattr(report, "explanation", "") or ""
+        for name in ENSEMBLE_MODELS:
+            line = next((ln for ln in reasoning.splitlines() if f"**{name}**:" in ln), "")
+            logger.info(f"  {name}: {line.strip() or 'not found in explanation'}")
+    for err in failed:
+        logger.error(f"Forecast failed: {err}")
+
     save_summary_report(forecast_reports)
+    danbot.log_report_summary(forecast_reports)

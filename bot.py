@@ -59,7 +59,7 @@ def _extract_community_float(question: MetaculusQuestion) -> float | None:
 
 
 class DanDanDonkeyBot(ForecastBot):
-    """Live bot: GDELT + Perplexity Sonar research, 3-model OpenRouter ensemble."""
+    """Live bot: GDELT + Gemini research, 3-model OpenRouter ensemble."""
 
     _max_concurrent_questions = 3
     _structure_output_validation_samples = 1
@@ -74,8 +74,8 @@ class DanDanDonkeyBot(ForecastBot):
 
     async def run_research(self, question: MetaculusQuestion) -> str:
         researcher = self.get_llm("researcher")
-        sonar = researcher if isinstance(researcher, GeneralLlm) else None
-        return await gather_research(question, researcher_llm=sonar)
+        researcher_llm = researcher if isinstance(researcher, GeneralLlm) else None
+        return await gather_research(question, researcher_llm=researcher_llm)
 
     async def _run_forecast_on_binary(
         self, question: BinaryQuestion, research: str

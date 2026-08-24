@@ -25,13 +25,13 @@ _SONAR_CAP = 4000
 # MODEL REGISTRY
 ###############################################################################
 
-RESEARCH_MODEL = "openrouter/perplexity/sonar"
-PARSER_MODEL = "openrouter/x-ai/grok-4-fast"
+RESEARCH_MODEL = "openrouter/google/gemini-2.5-flash"
+PARSER_MODEL = "openrouter/openai/gpt-4o"
 
 ENSEMBLE_MODELS = {
-    "DeepSeek-R1": "openrouter/deepseek/deepseek-r1",
+    "GPT-4o": "openrouter/openai/gpt-4o",
     "Claude-Sonnet": "openrouter/anthropic/claude-sonnet-4.6",
-    "Grok-4-Fast": "openrouter/x-ai/grok-4-fast",
+    "Gemini-Flash": "openrouter/google/gemini-2.5-flash",
 }
 
 _llm_cache: dict[str, GeneralLlm] = {}
@@ -87,7 +87,7 @@ def get_parser_llm() -> GeneralLlm:
 
 
 def get_default_forecast_llm() -> GeneralLlm:
-    return get_cached_llm(ENSEMBLE_MODELS["DeepSeek-R1"])
+    return get_cached_llm(ENSEMBLE_MODELS["Claude-Sonnet"])
 
 
 async def call_model(

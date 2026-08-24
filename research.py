@@ -20,9 +20,9 @@ _GDELT_MIN_INTERVAL = 5.2
 _gdelt_lock = threading.Lock()
 _gdelt_last_call = 0.0
 
-_SONAR_PROMPT = """
-You are a research assistant to a superforecaster. Search the web and write a concise
-research brief covering BOTH the outside view and inside view.
+_RESEARCH_PROMPT = """
+You are a research assistant to a superforecaster. Use current knowledge and search
+if available. Write a concise research brief covering BOTH the outside view and inside view.
 
 ## Question
 {question_text}
@@ -123,19 +123,19 @@ def fetch_gdelt_articles(query_text: str, max_articles: int = 8) -> str:
         return ""
 
 
-async def fetch_sonar(question: MetaculusQuestion, sonar_llm: GeneralLlm) -> str:
+async def fetch_web_research(question: MetaculusQuestion, researcher_llm: GeneralLlm) -> str:
     prompt = clean_indents(
-        _SONAR_PROMPT.format(
+        _RESEARCH_PROMPT.format(
             question_text=question.question_text,
             resolution_criteria=question.resolution_criteria or "",
             fine_print=question.fine_print or "",
         )
     )
     try:
-        result = await sonar_llm.invoke(prompt)
-        return f"**Sonar (web research):**\n{result}" if result else ""
+        result = await researcher_llm.invoke(prompt)
+        return f"**Web research (Gemini):**\n{result}" if result else ""
     except Exception as e:
-        logger.warning(f"Sonar fetch failed: {e}")
+        logger.warning(f"Web research fetch failed: {e}")
         return ""
 
 
@@ -143,32 +143,32 @@ async def run_research(
     question: MetaculusQuestion,
     researcher_llm: GeneralLlm | None = None,
 ) -> str:
-    sonar_llm = researcher_llm or get_researcher_llm()
+    researcher = researcher_llm or get_researcher_llm()
 
-    gdelt_raw, sonar_raw = await asyncio.gather(
+    gdelt_raw, web_raw = await asyncio.gather(
         asyncio.to_thread(fetch_gdelt_articles, question.question_text),
-        fetch_sonar(question, sonar_llm),
+        fetch_web_research(question, researcher),
         return_exceptions=True,
     )
 
     if isinstance(gdelt_raw, Exception):
         logger.warning(f"GDELT task failed: {gdelt_raw}")
         gdelt_raw = ""
-    if isinstance(sonar_raw, Exception):
-        logger.warning(f"Sonar task failed: {sonar_raw}")
-        sonar_raw = ""
+    if isinstance(web_raw, Exception):
+        logger.warning(f"Web research task failed: {web_raw}")
+        web_raw = ""
 
     gdelt_data = (gdelt_raw or "")[:_GDELT_CAP]
-    sonar_data = (sonar_raw or "")[:_SONAR_CAP]
+    web_data = (web_raw or "")[:_SONAR_CAP]
     community = fetch_metaculus_community(question)
 
-    parts = [part for part in (community, gdelt_data, sonar_data) if part]
+    parts = [part for part in (community, gdelt_data, web_data) if part]
     brief = "\n\n".join(parts) if parts else "(No research retrieved.)"
     if len(brief) > _EXTERNAL_DATA_CAP:
         brief = brief[:_EXTERNAL_DATA_CAP] + "\n[...truncated for length]"
 
     logger.info(
         f"Research for {question.page_url}: {len(brief)} chars "
-        f"(gdelt={bool(gdelt_data)}, sonar={bool(sonar_data)}, community={bool(community)})"
+        f"(gdelt={bool(gdelt_data)}, web={bool(web_data)}, community={bool(community)})"
     )
     return brief

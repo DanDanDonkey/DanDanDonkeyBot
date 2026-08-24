@@ -1,11 +1,11 @@
 # DanDanDonkeyBot
 
-LLM forecasting bot for the [Metaculus AI Forecasting Tournament](https://www.metaculus.com/aib/). Research is **GDELT headlines + Perplexity Sonar**; forecasts are a **3-model OpenRouter ensemble**.
+LLM forecasting bot for the [Metaculus AI Forecasting Tournament](https://www.metaculus.com/aib/). Research is **GDELT headlines + Gemini**; forecasts are a **3-model OpenRouter ensemble**.
 
 ```
 main.py          CLI (tournament / metaculus_cup / test_questions / postmortem)
 bot.py           ForecastBot adapter
-research.py      GDELT + Sonar (+ Metaculus community prior)
+research.py      GDELT + Gemini (+ Metaculus community prior)
 ensemble.py      3-model parallel forecast + log-odds aggregation
 llm_calls.py     Model registry and reused OpenRouter clients
 postmortem.py    JSONL prediction log + Brier stats
@@ -21,7 +21,7 @@ cp .env.template .env   # set METACULUS_TOKEN and OPENROUTER_API_KEY
 Required env vars:
 
 - `METACULUS_TOKEN` — from https://www.metaculus.com/aib
-- `OPENROUTER_API_KEY` — covers Sonar research and the three forecast models
+- `OPENROUTER_API_KEY` — covers Gemini research and the three forecast models (OpenAI, Anthropic, Google)
 
 ## Run
 
@@ -38,5 +38,5 @@ Tournament mode skips questions already forecasted. GitHub Actions (`.github/wor
 
 Swap IDs in `llm_calls.py`:
 
-- Research: `openrouter/perplexity/sonar`
-- Ensemble: DeepSeek-R1, Claude Sonnet 4.6, Grok-4-Fast
+- Research: `openrouter/google/gemini-2.5-flash`
+- Ensemble: GPT-4o, Claude Sonnet 4.6, Gemini 2.5 Flash
