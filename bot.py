@@ -59,7 +59,7 @@ def _extract_community_float(question: MetaculusQuestion) -> float | None:
 
 
 class DanDanDonkeyBot(ForecastBot):
-    """Live bot: GDELT + Gemini research, 3-model OpenRouter ensemble."""
+    """Live bot: GDELT + Gemini research, 3-model debate, calibeating aggregation."""
 
     _max_concurrent_questions = 3
     _structure_output_validation_samples = 1
@@ -119,19 +119,30 @@ class DanDanDonkeyBot(ForecastBot):
             """
         )
         community = extract_community_float(question)
-        final_pred, ensemble_pred, reasoning = await run_forecast_ensemble(
+        result = await run_forecast_ensemble(
             prompt, question.question_text, community
         )
         log_prediction(
             question_url=getattr(question, "page_url", "") or "",
             question_text=question.question_text,
-            prediction=final_pred,
+            prediction=result.final_pred,
             community_pred=community,
-            ensemble_pred=ensemble_pred,
+            ensemble_pred=result.ensemble_pred,
             question_type="binary",
+            alpha=result.alpha,
+            community_weight=result.community_weight,
+            metadata={
+                "alpha_source": result.alpha_source,
+                "debate_ran": result.debate_ran,
+                "phase1_probs": result.phase1_probs,
+                "phase2_probs": result.phase2_probs,
+                "model_probs": result.model_probs,
+            },
         )
-        logger.info(f"Forecasted {question.page_url}: {final_pred}")
-        return ReasonedPrediction(prediction_value=final_pred, reasoning=reasoning)
+        logger.info(f"Forecasted {question.page_url}: {result.final_pred}")
+        return ReasonedPrediction(
+            prediction_value=result.final_pred, reasoning=result.reasoning
+        )
 
     async def _run_forecast_on_multiple_choice(
         self, question: MultipleChoiceQuestion, research: str

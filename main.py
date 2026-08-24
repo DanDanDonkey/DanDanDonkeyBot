@@ -26,7 +26,12 @@ from llm_calls import (
     get_researcher_llm,
     require_openrouter_key,
 )
-from postmortem import compute_postmortem_stats
+from postmortem import (
+    choose_adaptive_alpha,
+    compute_postmortem_stats,
+    refresh_resolutions,
+    write_brier_tracker,
+)
 
 logging.basicConfig(
     level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s"
@@ -94,11 +99,13 @@ def save_summary_report(
     model_names = list(ENSEMBLE_MODELS.keys())
     header_models = " | ".join(model_names)
     sep_models = " | ".join(["--------"] * len(model_names))
+    alpha, alpha_info = choose_adaptive_alpha()
 
     md = [
         "# DanDanDonkeyBot — Forecast Summary",
         f"*Generated: {now} | Questions: {len(rows)}*",
-        f"*Research: GDELT + {RESEARCH_MODEL} | Ensemble: {', '.join(model_names)} | α={EXTREMIZATION_ALPHA}*",
+        f"*Research: GDELT + {RESEARCH_MODEL} | Ensemble: {', '.join(model_names)} (Phase 1 + debate)*",
+        f"*Calibeating α={alpha:.2f} ({alpha_info.get('source')}; default {EXTREMIZATION_ALPHA})*",
         f"*Community weight: {COMMUNITY_WEIGHT_DEFAULT} (default) / {COMMUNITY_WEIGHT_ECON} (econ)*",
         "",
         f"| # | Question | Community | {header_models} | Final | Δ Community |",
@@ -127,12 +134,17 @@ def save_summary_report(
         md.append("- None — all within 5pp of community.")
 
     stats = compute_postmortem_stats()
-    if "error" not in stats:
+    md += ["", "## Brier tracker", ""]
+    if "error" in stats and stats.get("n_resolved") is None:
+        md.append(f"- {stats['error']}")
+        md.append(f"- Open forecasts: {stats.get('n_open', 0)}")
+        md.append(f"- Adaptive α: {stats.get('alpha', EXTREMIZATION_ALPHA):.2f} ({stats.get('alpha_source')})")
+    else:
         md += [
-            "", "## Postmortem Stats (resolved questions)", "",
-            f"- Resolved: {stats['n_resolved']}",
-            f"- Bot Brier: {stats['avg_brier']:.4f}",
+            f"- Resolved: {stats.get('n_resolved', 0)} | Open: {stats.get('n_open', 0)}",
+            f"- Bot Brier: {stats.get('avg_brier', 'N/A')}",
             f"- Community Brier: {stats.get('avg_community_brier', 'N/A')}",
+            f"- Adaptive α: {stats.get('alpha', EXTREMIZATION_ALPHA):.2f} ({stats.get('alpha_source')})",
         ]
         if stats.get("recommendations"):
             md += ["", "### Tuning Recommendations"]
@@ -179,8 +191,16 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     if args.mode == "postmortem":
+        client = MetaculusClient()
+        try:
+            n_refreshed = refresh_resolutions(client)
+            logger.info(f"Refreshed {n_refreshed} resolutions")
+        except Exception as e:
+            logger.warning(f"Could not refresh resolutions: {e}")
+        choose_adaptive_alpha(force=True)
         stats = compute_postmortem_stats()
-        print(json.dumps(stats, indent=2))
+        write_brier_tracker()
+        print(json.dumps(stats, indent=2, default=str))
         raise SystemExit(0)
 
     require_openrouter_key()
@@ -190,6 +210,16 @@ if __name__ == "__main__":
 
     danbot = _build_bot(publish=publish, skip_previous=skip_previous)
     client = MetaculusClient()
+    try:
+        n_refreshed = refresh_resolutions(client)
+        logger.info(f"Refreshed {n_refreshed} resolutions from Metaculus")
+    except Exception as e:
+        logger.warning(f"Could not refresh resolutions: {e}")
+    alpha, alpha_info = choose_adaptive_alpha(force=True)
+    logger.info(
+        f"Calibeating α={alpha:.2f} ({alpha_info.get('source')}, "
+        f"n_resolved={alpha_info.get('n_resolved')})"
+    )
 
     if run_mode == "tournament":
         reports1 = asyncio.run(
@@ -230,4 +260,5 @@ if __name__ == "__main__":
         logger.error(f"Forecast failed: {err}")
 
     save_summary_report(forecast_reports)
+    write_brier_tracker()
     danbot.log_report_summary(forecast_reports)

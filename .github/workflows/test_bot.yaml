@@ -4,6 +4,10 @@ on:
   workflow_dispatch:
   pull_request:
 
+permissions:
+  contents: read
+  actions: read
+
 concurrency:
   group: ${{ github.workflow }}
   cancel-in-progress: false
@@ -11,7 +15,7 @@ concurrency:
 jobs:
   forecast_job:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - name: Check out repository
         uses: actions/checkout@v6
@@ -46,6 +50,19 @@ jobs:
             echo "OPENROUTER_API_KEY is empty"
             exit 1
           fi
+      - name: Restore Brier tracker
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p reports
+          ID=$(gh api "repos/${{ github.repository }}/actions/artifacts?name=brier-tracker&per_page=1" --jq '.artifacts[0].id // empty')
+          if [ -n "$ID" ]; then
+            gh api "repos/${{ github.repository }}/actions/artifacts/${ID}/zip" > /tmp/brier-tracker.zip
+            unzip -o /tmp/brier-tracker.zip -d reports
+          fi
+      - name: Run calibration unit tests
+        run: poetry run python -m unittest test_calibration.py
       - name: Run bot
         run: |
           poetry run python main.py --mode test_questions
@@ -59,3 +76,11 @@ jobs:
           name: test-bot-reports
           path: reports/
           if-no-files-found: ignore
+      - name: Upload Brier tracker
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: brier-tracker
+          path: reports/postmortem.jsonl
+          if-no-files-found: ignore
+          retention-days: 90

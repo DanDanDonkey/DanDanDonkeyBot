@@ -5,6 +5,10 @@ on:
   schedule:
     - cron: "0 0 */2 * *" # runs at midnight every 2 days
 
+permissions:
+  contents: read
+  actions: read
+
 concurrency:
   group: ${{ github.workflow }}
   cancel-in-progress: false
@@ -12,6 +16,7 @@ concurrency:
 jobs:
   forecast_job:
     runs-on: ubuntu-latest
+    timeout-minutes: 90
     steps:
       - name: Check out repository
         uses: actions/checkout@v6
@@ -33,9 +38,35 @@ jobs:
           key: venv-${{ runner.os }}-${{ steps.setup-python.outputs.python-version }}-${{ hashFiles('**/poetry.lock') }}
       - name: Install dependencies
         run: poetry install --no-interaction --no-root
+      - name: Restore Brier tracker
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p reports
+          ID=$(gh api "repos/${{ github.repository }}/actions/artifacts?name=brier-tracker&per_page=1" --jq '.artifacts[0].id // empty')
+          if [ -n "$ID" ]; then
+            gh api "repos/${{ github.repository }}/actions/artifacts/${ID}/zip" > /tmp/brier-tracker.zip
+            unzip -o /tmp/brier-tracker.zip -d reports
+          fi
       - name: Run bot
         run: |
           poetry run python main.py --mode metaculus_cup
         env:
           METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+      - name: Upload reports
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: metaculus-cup-reports
+          path: reports/
+          if-no-files-found: ignore
+      - name: Upload Brier tracker
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: brier-tracker
+          path: reports/postmortem.jsonl
+          if-no-files-found: ignore
+          retention-days: 90

@@ -2,6 +2,7 @@ import asyncio
 import logging
 import math
 import re
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Dict, List, Optional
 
@@ -21,6 +22,8 @@ ECON_KEYWORDS = [
     "trade deficit", "currency", "exchange rate", "bond", "yield", "monetary",
     "fiscal", "budget", "debt", "deficit", "oil price", "commodity",
 ]
+
+_P1_CONTEXT_CAP = 700
 
 _BINARY_STRUCTURE = """
 
@@ -48,6 +51,30 @@ If you have no specific counter-evidence, default to within 10pp of the communit
 One line only: "Probability: ZZ%"
 """
 
+_PHASE2_DEBATE_STRUCTURE = """
+
+## Debate Task (keep each section to 2-3 sentences)
+
+**1. Diagnose the disagreement**
+What is the single biggest gap between the forecasters above?
+Is it: (a) different reference class / base rate, (b) different weight on a specific
+piece of evidence, or (c) different interpretation of the community prior?
+
+**2. Steel-man the outlier**
+Take the forecast furthest from the median. Write its strongest possible case
+using only evidence from the research brief. No dismissals.
+
+**3. What the outlier missed**
+Name one specific thing the outlier ignored or underweighted from the research.
+
+**4. Coherence check**
+In one sentence: does your Phase 1 reasoning actually justify your Phase 1 number,
+or is there a mismatch you need to correct?
+
+**5. Revised forecast**
+Range first (e.g. "35–45%"), then: "Revised Probability: ZZ%"
+"""
+
 
 ###############################################################################
 # ENSEMBLE MATH
@@ -55,6 +82,7 @@ One line only: "Probability: ZZ%"
 
 def parse_probability(text: str) -> Optional[float]:
     for pattern in [
+        r"[Rr]evised\s+[Pp]robability[:\s]+(\d+\.?\d*)\s*%",
         r"[Pp]robability[:\s]+(\d+\.?\d*)\s*%",
         r"\b(\d+\.?\d*)\s*%",
     ]:
@@ -80,14 +108,17 @@ def community_anchored_blend(
     model_pred: float,
     community_pred: Optional[float],
     community_weight: float = COMMUNITY_WEIGHT_DEFAULT,
+    *,
+    log: bool = True,
 ) -> float:
     if community_pred is None:
         return model_pred
     blended = (1 - community_weight) * model_pred + community_weight * community_pred
-    logger.info(
-        f"  Community blend: ensemble={model_pred:.3f}, community={community_pred:.3f} "
-        f"→ {blended:.3f} (weight={community_weight})"
-    )
+    if log:
+        logger.info(
+            f"  Community blend: ensemble={model_pred:.3f}, community={community_pred:.3f} "
+            f"→ {blended:.3f} (weight={community_weight})"
+        )
     return max(0.01, min(0.99, blended))
 
 
@@ -174,27 +205,71 @@ async def gather_ensemble_texts(prompt: str) -> Dict[str, str]:
     return results
 
 
+###############################################################################
+# DEBATE + CALIBEATING
+###############################################################################
+
+@dataclass
+class EnsembleResult:
+    final_pred: float
+    ensemble_pred: float
+    reasoning: str
+    alpha: float
+    alpha_source: str
+    community_weight: float
+    phase1_probs: Dict[str, Optional[float]] = field(default_factory=dict)
+    phase2_probs: Dict[str, Optional[float]] = field(default_factory=dict)
+    model_probs: Dict[str, float] = field(default_factory=dict)
+    debate_ran: bool = False
+
+
+def _fmt_prob(prob: Optional[float]) -> str:
+    return f"{prob * 100:.1f}%" if prob is not None else "failed"
+
+
 def format_ensemble_reasoning(
-    texts: Dict[str, str],
-    probs: Dict[str, Optional[float]],
+    phase1_probs: Dict[str, Optional[float]],
+    phase2_texts: Dict[str, str],
+    phase2_probs: Dict[str, Optional[float]],
+    final_probs: Dict[str, Optional[float]],
     ensemble_pred: float,
     final_pred: float,
     community_pred: Optional[float],
     community_weight: float,
+    alpha: float,
+    alpha_source: str,
+    debate_ran: bool,
 ) -> str:
-    valid = [p for p in probs.values() if p is not None]
+    valid = [p for p in final_probs.values() if p is not None]
     spread = (max(valid) - min(valid)) * 100 if len(valid) > 1 else 0
-    lines = ["## Multi-Model Ensemble Results\n"]
+    p1_valid = [p for p in phase1_probs.values() if p is not None]
+    p1_spread = (max(p1_valid) - min(p1_valid)) * 100 if len(p1_valid) > 1 else 0
+
+    lines = ["## Multi-Model Debate Results\n"]
+    lines.append("### Phase 1 — Independent forecasts")
+    if p1_valid:
+        lines.append(
+            f"*Range {min(p1_valid) * 100:.0f}–{max(p1_valid) * 100:.0f}% "
+            f"(spread {p1_spread:.0f}pp)*"
+        )
     for name in ENSEMBLE_MODELS:
-        prob = probs.get(name)
-        lines.append(f"- **{name}**: {f'{prob * 100:.1f}%' if prob is not None else 'failed'}")
-        excerpt = (texts.get(name) or "").strip()
-        if excerpt:
-            lines.append(f"  _{excerpt[:400]}_\n")
+        lines.append(f"- **{name}**: {_fmt_prob(phase1_probs.get(name))}")
+
+    if debate_ran:
+        lines.append("\n### Phase 2 — Debate")
+        for name in ENSEMBLE_MODELS:
+            lines.append(f"- **{name}**: {_fmt_prob(phase2_probs.get(name))}")
+            excerpt = (phase2_texts.get(name) or "").strip()
+            if excerpt:
+                lines.append(f"  _{excerpt[:400]}_\n")
+    else:
+        lines.append("\n### Phase 2 — Skipped (not enough Phase 1 forecasts to debate)")
+
     lines.append("\n### Aggregation")
-    lines.append(f"Spread: {spread:.0f}pp")
+    lines.append(f"Spread after debate: {spread:.0f}pp")
     lines.append(
-        f"Log-odds extremization (α={EXTREMIZATION_ALPHA}): **{ensemble_pred * 100:.1f}%**"
+        f"Calibeating log-odds extremization (α={alpha:.2f}, {alpha_source}): "
+        f"**{ensemble_pred * 100:.1f}%**"
     )
     if community_pred is not None:
         lines.append(
@@ -206,30 +281,119 @@ def format_ensemble_reasoning(
     return "\n".join(lines)
 
 
+async def _run_debate_round(
+    question_text: str,
+    phase1_texts: Dict[str, str],
+    phase1_probs: Dict[str, Optional[float]],
+    community_pred: Optional[float],
+) -> Dict[str, str]:
+    valid = [p for p in phase1_probs.values() if p is not None]
+    p1_summary = (
+        f"Phase 1 range: {min(valid) * 100:.0f}% – {max(valid) * 100:.0f}%  "
+        f"(spread: {(max(valid) - min(valid)) * 100:.0f}pp)"
+        if valid
+        else "Phase 1 produced no valid probabilities."
+    )
+    community_line = (
+        f"Metaculus community prediction: {community_pred * 100:.1f}%"
+        if community_pred is not None
+        else "Metaculus community prediction: unknown"
+    )
+    debate_context = "\n\n".join(
+        f"### {name} — Phase 1: {_fmt_prob(phase1_probs.get(name))}\n"
+        f"{(text or '')[:_P1_CONTEXT_CAP]}"
+        for name, text in phase1_texts.items()
+    )
+    n_models = len(ENSEMBLE_MODELS)
+    revision_prompt = (
+        f"You are one of {n_models} independent forecasters debating this question:\n\n"
+        f"**{question_text}**\n\n"
+        f"{community_line}\n\n"
+        f"**{p1_summary}** — read the other forecasts and revise yours.\n\n"
+        f"## All Phase 1 Forecasts\n\n"
+        f"{debate_context}\n"
+        + _PHASE2_DEBATE_STRUCTURE
+    )
+    return await gather_ensemble_texts(revision_prompt)
+
+
 async def run_forecast_ensemble(
     prompt: str,
     question_text: str,
     community_pred: Optional[float] = None,
-) -> tuple[float, float, str]:
-    logger.info("=== FORECAST ENSEMBLE: 3-model parallel ===")
-    texts = await gather_ensemble_texts(prompt + _BINARY_STRUCTURE)
-    probs: Dict[str, Optional[float]] = {}
-    for name, text in texts.items():
-        prob = parse_probability(text)
-        probs[name] = prob
-        logger.info(f"  {name}: {f'{prob * 100:.1f}%' if prob is not None else 'PARSE FAIL'}")
+) -> EnsembleResult:
+    from postmortem import choose_adaptive_alpha
 
-    valid = [p for p in probs.values() if p is not None]
+    logger.info("=== FORECAST ENSEMBLE: Phase 1 — independent forecasts ===")
+    phase1_texts = await gather_ensemble_texts(prompt + _BINARY_STRUCTURE)
+    phase1_probs: Dict[str, Optional[float]] = {}
+    for name, text in phase1_texts.items():
+        prob = parse_probability(text)
+        phase1_probs[name] = prob
+        logger.info(f"  Phase 1 – {name}: {_fmt_prob(prob)}")
+
+    valid_p1 = {n: p for n, p in phase1_probs.items() if p is not None}
+    debate_ran = len(valid_p1) >= 2
+    phase2_texts: Dict[str, str] = {}
+    phase2_probs: Dict[str, Optional[float]] = {name: None for name in ENSEMBLE_MODELS}
+    final_probs: Dict[str, Optional[float]] = dict(phase1_probs)
+
+    if debate_ran:
+        logger.info("=== FORECAST ENSEMBLE: Phase 2 — debate ===")
+        phase2_texts = await _run_debate_round(
+            question_text, phase1_texts, phase1_probs, community_pred
+        )
+        for name, text in phase2_texts.items():
+            prob = parse_probability(text)
+            phase2_probs[name] = prob
+            if prob is not None:
+                final_probs[name] = prob
+                logger.info(f"  Phase 2 – {name}: {prob * 100:.1f}%")
+            else:
+                fallback = phase1_probs.get(name)
+                logger.info(
+                    f"  Phase 2 – {name}: parse fail → P1 fallback {_fmt_prob(fallback)}"
+                )
+    else:
+        logger.info("=== FORECAST ENSEMBLE: Phase 2 skipped (need ≥2 Phase 1 forecasts) ===")
+
+    valid = [p for p in final_probs.values() if p is not None]
+    alpha, alpha_info = choose_adaptive_alpha()
+    alpha_source = str(alpha_info.get("source", "default"))
     if not valid:
         logger.error("All ensemble calls failed — returning 0.5")
         ensemble_pred = 0.5
     else:
-        ensemble_pred = extremize_log_odds(valid)
+        ensemble_pred = extremize_log_odds(valid, alpha=alpha)
 
     weight = get_community_weight(question_text)
     final_pred = community_anchored_blend(ensemble_pred, community_pred, weight)
     reasoning = format_ensemble_reasoning(
-        texts, probs, ensemble_pred, final_pred, community_pred, weight
+        phase1_probs,
+        phase2_texts,
+        phase2_probs,
+        final_probs,
+        ensemble_pred,
+        final_pred,
+        community_pred,
+        weight,
+        alpha,
+        alpha_source,
+        debate_ran,
     )
-    logger.info(f"  Ensemble final: {final_pred * 100:.1f}%")
-    return final_pred, ensemble_pred, reasoning
+    logger.info(
+        f"  Ensemble final: {final_pred * 100:.1f}% "
+        f"(α={alpha:.2f} {alpha_source}, debate={'yes' if debate_ran else 'no'})"
+    )
+    return EnsembleResult(
+        final_pred=final_pred,
+        ensemble_pred=ensemble_pred,
+        reasoning=reasoning,
+        alpha=alpha,
+        alpha_source=alpha_source,
+        community_weight=weight,
+        phase1_probs=phase1_probs,
+        phase2_probs=phase2_probs,
+        model_probs={n: p for n, p in final_probs.items() if p is not None},
+        debate_ran=debate_ran,
+    )
