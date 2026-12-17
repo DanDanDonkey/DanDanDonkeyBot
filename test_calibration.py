@@ -6,7 +6,14 @@ import unittest
 from unittest.mock import patch
 
 import postmortem
-from ensemble import parse_probability, run_forecast_ensemble
+from ensemble import (
+    average_percentile_maps,
+    parse_numeric_percentiles,
+    parse_probability,
+    run_forecast_ensemble,
+)
+from forecasting_tools import BinaryQuestion
+from research import extract_community_float
 from llm_calls import EXTREMIZATION_ALPHA
 from postmortem import choose_adaptive_alpha, log_prediction, replay_prediction
 
@@ -15,6 +22,50 @@ class ParseProbabilityTests(unittest.TestCase):
     def test_prefers_revised_probability(self):
         text = "Probability: 40%\nRevised Probability: 28%"
         self.assertAlmostEqual(parse_probability(text), 0.28)
+
+    def test_truncated_output_is_a_parse_failure(self):
+        # Cut off before the final line: must not fall back to a percentage in the reasoning.
+        text = "A. Base rate ~30%. B. Polling swing 12%. C. I estimate 55-70%. D. Community"
+        self.assertIsNone(parse_probability(text))
+
+    def test_decimal_answer(self):
+        self.assertAlmostEqual(parse_probability("Base rate ~20%.\nProbability: 0.35"), 0.35)
+
+    def test_markdown_bold_forms(self):
+        self.assertAlmostEqual(parse_probability("**Probability:** 35%"), 0.35)
+        text = "Probability: **35%**\n(I'd go up to 45% if X happens)"
+        self.assertAlmostEqual(parse_probability(text), 0.35)
+
+    def test_probability_range_heading_is_ignored(self):
+        text = "**C. Probability Range**\nI estimate 30-50%.\n**E. Final Probability**\nProbability: 41%"
+        self.assertAlmostEqual(parse_probability(text), 0.41)
+
+
+class NumericParseTests(unittest.TestCase):
+    def test_magnitude_words_defer_to_llm_parser(self):
+        text = "Percentile 10: 1.2 million\nPercentile 50: 1.5 million\nPercentile 90: 2 million"
+        self.assertIsNone(parse_numeric_percentiles(text))
+
+    def test_currency_and_commas(self):
+        text = "Percentile 10: $1,200\nPercentile 50: $1,500\nPercentile 90: $2,000"
+        self.assertEqual(parse_numeric_percentiles(text), {0.1: 1200.0, 0.5: 1500.0, 0.9: 2000.0})
+
+    def test_non_increasing_values_rejected(self):
+        text = "Percentile 10: 50\nPercentile 50: 40\nPercentile 90: 60"
+        self.assertIsNone(parse_numeric_percentiles(text))
+
+    def test_average_that_breaks_ordering_is_rejected(self):
+        maps = [{0.1: 10.0, 0.5: 20.0, 0.9: 30.0}, {0.1: 10.0, 0.4: 50.0, 0.9: 60.0}]
+        self.assertIsNone(average_percentile_maps(maps))
+
+
+class CommunityPredictionTests(unittest.TestCase):
+    def test_reads_forecasting_tools_field(self):
+        q = BinaryQuestion(question_text="x", community_prediction_at_access_time=0.3)
+        self.assertAlmostEqual(extract_community_float(q), 0.3)
+
+    def test_hidden_community_is_none(self):
+        self.assertIsNone(extract_community_float(BinaryQuestion(question_text="x")))
 
 
 class AdaptiveAlphaTests(unittest.TestCase):

@@ -80,16 +80,28 @@ Range first (e.g. "35–45%"), then: "Revised Probability: ZZ%"
 # ENSEMBLE MATH
 ###############################################################################
 
+# "Probability: 35%", "**Probability:** 35%", "Probability: **35%**", "Probability: 0.35".
+# A heading such as "Probability Range" does not match because a colon must follow "Probability".
+_PROB_LINE = re.compile(
+    r"(?i)\b(revised\s+)?probability\s*\**\s*[:=]\s*\**\s*(\d+(?:\.\d+)?)\s*(%)?"
+)
+
+
 def parse_probability(text: str) -> Optional[float]:
-    for pattern in [
-        r"[Rr]evised\s+[Pp]robability[:\s]+(\d+\.?\d*)\s*%",
-        r"[Pp]robability[:\s]+(\d+\.?\d*)\s*%",
-        r"\b(\d+\.?\d*)\s*%",
-    ]:
-        matches = re.findall(pattern, text)
-        if matches:
-            return max(0.01, min(0.99, float(matches[-1]) / 100))
-    return None
+    """Read the model's stated final probability.
+
+    Returns None when there is no explicit "Probability:" line (for example when the
+    output was cut off), so a failed model is dropped instead of a stray percentage
+    from its reasoning being used as its forecast.
+    """
+    matches = list(_PROB_LINE.finditer(text or ""))
+    if not matches:
+        return None
+    revised = [m for m in matches if m.group(1)]
+    m = (revised or matches)[-1]
+    value = float(m.group(2))
+    prob = value / 100 if (m.group(3) or value > 1) else value
+    return max(0.01, min(0.99, prob))
 
 
 def extremize_log_odds(
@@ -129,12 +141,33 @@ def get_community_weight(question_text: str) -> float:
     return COMMUNITY_WEIGHT_DEFAULT
 
 
+_MAGNITUDE_WORDS = {
+    "k", "thousand", "m", "mn", "mil", "million", "millions",
+    "b", "bn", "billion", "billions", "t", "tn", "trillion", "trillions",
+}
+
+
+def _is_increasing(values: List[float]) -> bool:
+    return all(a < b for a, b in zip(values, values[1:]))
+
+
 def parse_numeric_percentiles(text: str) -> Optional[Dict[float, float]]:
-    matches = re.findall(r"[Pp]ercentile\s+(\d+)\s*:\s*([-+]?[\d,]*\.?\d+)", text)
+    """Regex-parse "Percentile NN: value" lines.
+
+    Returns None (so the caller falls back to the LLM parser) when a value carries a
+    magnitude word like "1.2 million", or when the values do not increase with the
+    percentile, rather than guessing.
+    """
+    matches = re.findall(
+        r"[Pp]ercentile\s+(\d+)\s*:\s*[$£€]?\s*([-+]?[\d,]*\.?\d+)[ \t]*([A-Za-z]+)?",
+        text,
+    )
     if len(matches) < 3:
         return None
     parsed: Dict[float, float] = {}
-    for raw_p, raw_v in matches:
+    for raw_p, raw_v, suffix in matches:
+        if suffix and suffix.lower() in _MAGNITUDE_WORDS:
+            return None
         p = float(raw_p)
         if p > 1:
             p = p / 100.0
@@ -144,7 +177,9 @@ def parse_numeric_percentiles(text: str) -> Optional[Dict[float, float]]:
             parsed[p] = float(raw_v.replace(",", ""))
         except ValueError:
             continue
-    return parsed if len(parsed) >= 3 else None
+    if len(parsed) < 3 or not _is_increasing([parsed[k] for k in sorted(parsed)]):
+        return None
+    return parsed
 
 
 def parse_date_percentiles(text: str) -> Optional[Dict[float, datetime]]:
@@ -162,7 +197,9 @@ def parse_date_percentiles(text: str) -> Optional[Dict[float, datetime]]:
             parsed[p] = datetime.strptime(raw_d, "%Y-%m-%d").replace(tzinfo=timezone.utc)
         except ValueError:
             continue
-    return parsed if len(parsed) >= 3 else None
+    if len(parsed) < 3 or not _is_increasing([parsed[k].timestamp() for k in sorted(parsed)]):
+        return None
+    return parsed
 
 
 def average_percentile_maps(
@@ -178,7 +215,10 @@ def average_percentile_maps(
         values = [item[key] for item in maps if key in item]
         if values:
             averaged[key] = sum(values) / len(values)
-    return averaged or None
+    # Averaging percentiles that only some models gave can break the ordering.
+    if not averaged or not _is_increasing([averaged[k] for k in sorted(averaged)]):
+        return None
+    return averaged
 
 
 def count_percentile_lines(text: str) -> int:

@@ -15,7 +15,7 @@ COMMUNITY_WEIGHT_DEFAULT = 0.40
 COMMUNITY_WEIGHT_ECON = 0.55
 
 MAX_TOKENS_RESEARCH = 1500
-MAX_TOKENS_FORECAST = 1500
+MAX_TOKENS_FORECAST = 3000
 
 _EXTERNAL_DATA_CAP = 6000
 _GDELT_CAP = 1500
@@ -25,13 +25,13 @@ _SONAR_CAP = 4000
 # MODEL REGISTRY
 ###############################################################################
 
-RESEARCH_MODEL = "openrouter/google/gemini-2.5-flash"
+RESEARCH_MODEL = "openrouter/google/gemini-4-hydrogen"
 PARSER_MODEL = "openrouter/openai/gpt-4o"
 
 ENSEMBLE_MODELS = {
     "GPT-4o": "openrouter/openai/gpt-4o",
     "Claude-Sonnet": "openrouter/anthropic/claude-sonnet-4.6",
-    "Gemini-Flash": "openrouter/google/gemini-2.5-flash",
+    "Gemini": "openrouter/google/gemini-4-hydrogen",
 }
 
 _llm_cache: dict[str, GeneralLlm] = {}

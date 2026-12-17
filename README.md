@@ -1,11 +1,11 @@
 # DanDanDonkeyBot
 
-LLM forecasting bot for the [Metaculus AI Forecasting Tournament](https://www.metaculus.com/aib/). Research is **GDELT headlines + Gemini**. Forecasts are a **3-model OpenRouter debate**, then **calibeating** (log-odds extremization with α adapted from past Brier scores, plus a community blend).
+LLM forecasting bot for the [Metaculus AI Forecasting Tournament](https://www.metaculus.com/aib/). Research is **GDELT headlines + a Gemini background brief** (the brief comes from the model's own knowledge; it has no live web search). Forecasts are a **3-model OpenRouter debate**, then **calibeating** (log-odds extremization with α adapted from past Brier scores, plus a community blend).
 
 ```
 main.py          CLI (tournament / metaculus_cup / test_questions / postmortem)
 bot.py           ForecastBot adapter
-research.py      GDELT + Gemini (+ Metaculus community prior)
+research.py      GDELT + Gemini brief (+ Metaculus community prior when visible)
 ensemble.py      Phase 1 forecasts + Phase 2 debate + aggregation
 llm_calls.py     Model registry and reused OpenRouter clients
 postmortem.py    Brier tracker, resolution refresh, adaptive α
@@ -41,5 +41,9 @@ Adaptive α stays at **1.2** until **5** binary questions have resolved, then pi
 
 Swap IDs in `llm_calls.py`:
 
-- Research: `openrouter/google/gemini-2.5-flash`
-- Ensemble: GPT-4o, Claude Sonnet 4.6, Gemini 2.5 Flash
+- Research: `openrouter/google/gemini-4-hydrogen`
+- Ensemble: GPT-4o, Claude Sonnet 4.6, Gemini 4 Hydrogen
+
+The OpenRouter key is limited to the OpenAI, Anthropic and Google AI Studio providers, so pick models those providers serve. Check an ID with `curl https://openrouter.ai/api/v1/models/<id>/endpoints`.
+
+Tournament IDs come from `forecasting-tools` (`MetaculusClient.CURRENT_*`), so bump that package each season to follow the current tournaments.

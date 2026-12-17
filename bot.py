@@ -122,6 +122,17 @@ class DanDanDonkeyBot(ForecastBot):
         result = await run_forecast_ensemble(
             prompt, question.question_text, community
         )
+        # Conditional sub-questions share their parent's URL and don't resolve like
+        # ordinary binaries, so keep them out of the Brier tracker.
+        if getattr(question, "conditional_type", None) is None:
+            self._log_binary(question, community, result)
+        logger.info(f"Forecasted {question.page_url}: {result.final_pred}")
+        return ReasonedPrediction(
+            prediction_value=result.final_pred, reasoning=result.reasoning
+        )
+
+    @staticmethod
+    def _log_binary(question: BinaryQuestion, community, result) -> None:
         log_prediction(
             question_url=getattr(question, "page_url", "") or "",
             question_text=question.question_text,
@@ -138,10 +149,6 @@ class DanDanDonkeyBot(ForecastBot):
                 "phase2_probs": result.phase2_probs,
                 "model_probs": result.model_probs,
             },
-        )
-        logger.info(f"Forecasted {question.page_url}: {result.final_pred}")
-        return ReasonedPrediction(
-            prediction_value=result.final_pred, reasoning=result.reasoning
         )
 
     async def _run_forecast_on_multiple_choice(
@@ -222,13 +229,14 @@ class DanDanDonkeyBot(ForecastBot):
                 pass
         probs: dict[str, float] = {}
         for option in question.options:
-            match = re.search(
+            # The final answer block comes last, so take the last mention of each option.
+            found = re.findall(
                 re.escape(option) + r"[:\s]+(\d+\.?\d*)\s*%",
                 text,
                 flags=re.IGNORECASE,
             )
-            if match:
-                probs[option] = max(0.01, min(0.99, float(match.group(1)) / 100))
+            if found:
+                probs[option] = max(0.01, min(0.99, float(found[-1]) / 100))
         if len(probs) != len(question.options):
             return None
         return self._option_dict_to_list(probs, question.options)
@@ -388,7 +396,10 @@ class DanDanDonkeyBot(ForecastBot):
                 values = [item[key] for item in maps if key in item]
                 avg_ts = sum(v.timestamp() for v in values) / len(values)
                 percentile_list.append(Percentile(percentile=key, value=avg_ts))
-        else:
+            avg_values = [pct.value for pct in percentile_list]
+            if any(a >= b for a, b in zip(avg_values, avg_values[1:])):
+                maps = []  # averaging broke the ordering; use the LLM parser instead
+        if not maps:
             best = max(texts.values(), key=count_percentile_lines, default="")
             date_percentiles = await self._structure_dates(best, question)
             percentile_list = [
@@ -535,7 +546,7 @@ class DanDanDonkeyBot(ForecastBot):
         if (
             question_type in ["parent", "child"]
             and previous_forecasts
-            and question_type not in self.force_reforecast_in_conditional
+            and question_type not in getattr(self, "force_reforecast_in_conditional", ())
         ):
             pf = previous_forecasts[-1]
             if pf.timestamp_end is None or pf.timestamp_end > datetime.now(timezone.utc):

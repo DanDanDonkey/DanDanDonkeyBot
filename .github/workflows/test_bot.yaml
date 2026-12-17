@@ -51,6 +51,7 @@ jobs:
             exit 1
           fi
       - name: Restore Brier tracker
+        id: restore
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
@@ -76,11 +77,3 @@ jobs:
           name: test-bot-reports
           path: reports/
           if-no-files-found: ignore
-      - name: Upload Brier tracker
-        if: always()
-        uses: actions/upload-artifact@v5
-        with:
-          name: brier-tracker
-          path: reports/postmortem.jsonl
-          if-no-files-found: ignore
-          retention-days: 90

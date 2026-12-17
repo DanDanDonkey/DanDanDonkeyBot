@@ -21,8 +21,9 @@ _gdelt_lock = threading.Lock()
 _gdelt_last_call = 0.0
 
 _RESEARCH_PROMPT = """
-You are a research assistant to a superforecaster. Use current knowledge and search
-if available. Write a concise research brief covering BOTH the outside view and inside view.
+You are a research assistant to a superforecaster. You have no live web access, so rely on
+what you know and say clearly when your knowledge may be out of date. Write a concise research
+brief covering BOTH the outside view and inside view.
 
 ## Question
 {question_text}
@@ -53,18 +54,15 @@ Produce a brief with EXACTLY these sections:
 - Brief overall assessment integrating both views
 - Do NOT give a probability
 
-Be concise. Cite sources.
+Be concise. Name sources where you know them.
 """
 
 
 def extract_community_float(question: MetaculusQuestion) -> Optional[float]:
-    try:
-        cp = question.community_prediction
-        if isinstance(cp, float):
-            return cp
-    except Exception:
-        pass
-    return None
+    # forecasting-tools names this field community_prediction_at_access_time.
+    # It is None when Metaculus hides the community forecast (e.g. bot-only tournaments).
+    cp = getattr(question, "community_prediction_at_access_time", None)
+    return float(cp) if isinstance(cp, (int, float)) else None
 
 
 def fetch_metaculus_community(question: MetaculusQuestion) -> str:
@@ -133,7 +131,7 @@ async def fetch_web_research(question: MetaculusQuestion, researcher_llm: Genera
     )
     try:
         result = await researcher_llm.invoke(prompt)
-        return f"**Web research (Gemini):**\n{result}" if result else ""
+        return f"**Background (model knowledge, no live web search):**\n{result}" if result else ""
     except Exception as e:
         logger.warning(f"Web research fetch failed: {e}")
         return ""

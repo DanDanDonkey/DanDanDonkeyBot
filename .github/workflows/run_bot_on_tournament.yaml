@@ -39,6 +39,7 @@ jobs:
       - name: Install dependencies
         run: poetry install --no-interaction --no-root
       - name: Restore Brier tracker
+        id: restore
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
@@ -63,7 +64,9 @@ jobs:
           path: reports/
           if-no-files-found: ignore
       - name: Upload Brier tracker
-        if: always()
+        # Only upload if the previous history was restored; otherwise a failed
+        # restore would replace the whole history with this run's records.
+        if: always() && steps.restore.outcome == 'success'
         uses: actions/upload-artifact@v5
         with:
           name: brier-tracker
