@@ -60,7 +60,7 @@ def _extract_community_float(question: MetaculusQuestion) -> float | None:
 
 
 class DanDanDonkeyBot(ForecastBot):
-    """Live bot: GDELT + Gemini research, 3-model debate, calibeating aggregation."""
+    """Live bot: GDELT + GPT-4o research, 3-model debate, calibeating aggregation."""
 
     _max_concurrent_questions = 3
     _structure_output_validation_samples = 1
