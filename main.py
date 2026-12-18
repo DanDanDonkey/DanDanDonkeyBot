@@ -12,7 +12,6 @@ dotenv.load_dotenv()
 
 from forecasting_tools import MetaculusClient
 
-import research
 import run_health
 from bot import RUN_LOG, DanDanDonkeyBot
 from llm_calls import (
@@ -36,6 +35,27 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 TEST_TOURNAMENT = "bot-testing-area"
+
+# Credit floors on the OpenRouter key, so the prize tournaments keep first call on the
+# donated credit: the Metaculus Cup (practice, no prizes for bots) stops well before
+# the seasonal tournament and MiniBench do.
+CREDIT_FLOOR_USD = {
+    "tournament": float(os.environ.get("TOURNAMENT_CREDIT_FLOOR_USD") or 5),
+    "metaculus_cup": float(os.environ.get("CUP_CREDIT_FLOOR_USD") or 40),
+    "test_questions": 2.0,
+}
+
+
+def credit_below_floor(credit: dict | None, run_mode: str) -> bool:
+    """True if the key reports less credit left than this mode's floor."""
+    left = (credit or {}).get("limit_remaining")
+    if not isinstance(left, (int, float)):
+        return False  # no limit on the key, or it could not be read: carry on
+    floor = CREDIT_FLOOR_USD.get(run_mode, 0.0)
+    if left < floor:
+        logger.warning(f"Only ${left:.2f} of credit left, below the ${floor:.2f} floor for {run_mode}; not forecasting")
+        return True
+    return False
 TEST_TYPES = ("binary", "numeric", "multiple_choice", "date")
 
 
@@ -147,10 +167,13 @@ if __name__ == "__main__":
         raise SystemExit(0)
 
     require_openrouter_key()
-    log_key_credit()
     run_mode: Literal["tournament", "metaculus_cup", "test_questions"] = args.mode
+    if credit_below_floor(log_key_credit(), run_mode):
+        raise SystemExit(0)
     publish = run_mode != "test_questions"
-    skip_previous = run_mode == "tournament"
+    # The Cup runs every 2 days; re-forecasting every open question each time would
+    # spend more on practice than on the prize tournaments.
+    skip_previous = run_mode in ("tournament", "metaculus_cup")
 
     danbot = _build_bot(publish=publish, skip_previous=skip_previous)
     run_health.reset()
@@ -174,8 +197,6 @@ if __name__ == "__main__":
     else:
         questions = _one_of_each_type(client)
         forecast_reports = asyncio.run(danbot.forecast_questions(questions, return_exceptions=True))
-        # GDELT only runs when both paid sources fail, so check it still answers.
-        run_health.record_gdelt_probe(asyncio.run(research.probe_gdelt()))
 
     ok = [r for r in forecast_reports if not isinstance(r, BaseException)]
     failed = [r for r in forecast_reports if isinstance(r, BaseException)]

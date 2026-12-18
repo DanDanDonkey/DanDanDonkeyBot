@@ -23,22 +23,13 @@ def reset() -> None:
     _warnings.clear()
 
 
-def record_research(url: str, *, asknews: bool, web: bool, gdelt: bool = False) -> None:
-    if not (asknews or web or gdelt):
-        _problems.append(f"{url}: no research (AskNews, web search and GDELT all empty); skipped")
-    elif gdelt:
-        _problems.append(f"{url}: AskNews and web search both empty; GDELT headlines only")
+def record_research(url: str, *, asknews: bool, web: bool) -> None:
+    if not (asknews or web):
+        _problems.append(f"{url}: no research (AskNews and web search both empty); skipped")
     elif not asknews:
         _warnings.append(f"{url}: no AskNews articles")
     elif not web:
         _warnings.append(f"{url}: no web search results")
-
-
-def record_gdelt_probe(articles: int) -> None:
-    if not articles:
-        _warnings.append("GDELT fallback returned nothing for its test query")
-    else:
-        logger.info(f"GDELT fallback answered: {articles} articles for its test query")
 
 
 def record_models(url: str, answered: int, total: int) -> None:

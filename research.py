@@ -2,23 +2,18 @@
 
 Web search is the search model's own (native) search through OpenRouter, paid from the
 OpenRouter credits; with PERPLEXITY_API_KEY set it is Perplexity instead. Both sources
-run in parallel. If both come back empty, GDELT's free news index is the
-fallback: headlines with dates and links, no article text. If that is empty too, the
-question is skipped (NoResearch) so no model money is spent forecasting blind; the
-tournament run picks it up again next time. The helper model turns their output into one brief with
+run in parallel. If both come back empty, the question is skipped (NoResearch) so no
+model money is spent forecasting blind; the tournament run picks it up again next time. The helper model turns their output into one brief with
 numbered sources [S1], [S2], ... that the map's evidence fields can cite. The brief
 gives facts and dates only, never a probability.
 """
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import os
-import re
 from datetime import datetime
 
-import httpx
 
 from forecasting_tools import MetaculusQuestion, clean_indents
 
@@ -31,7 +26,6 @@ from llm_calls import (
     _cost_from_response,
     _openrouter,
     chat,
-    chat_json,
     check_budget,
     record_cost,
 )
@@ -200,120 +194,6 @@ async def fetch_web(question: MetaculusQuestion) -> str:
     return text[:_WEB_CAP]
 
 
-###############################################################################
-# GDELT (free fallback)
-###############################################################################
-
-_GDELT_URL = "https://api.gdeltproject.org/api/v2/doc/doc"
-_GDELT_MAX_ARTICLES = 30
-# GDELT asks for at most one request every 5 seconds from a client.
-_GDELT_GAP_S = 5.5
-_gdelt_lock = asyncio.Lock()
-_STOPWORDS = set(
-    "a an and are as at be before by did do does for from has have how if in into is it "
-    "its more next of on or than that the their there this to under until what when where "
-    "which who will with within would after between during least most over per any".split()
-)
-
-_GDELT_QUERY_TASK = """
-Write search queries for the GDELT news index to find recent news on this question.
-
-Question: {question}
-
-GDELT matches articles that contain every keyword in a query. Each query has 2 to 4
-keywords; a multi-word name goes in double quotes, e.g. "Federal Reserve". No words
-shorter than 3 letters, no operators other than quotes. The first query is the most
-specific, the second broader.
-
-Reply with JSON only: {{"queries": ["...", "..."]}}
-"""
-
-
-def _fallback_queries(text: str) -> list[str]:
-    """Keyword queries without a model: the longest content words of the question."""
-    words = [w for w in re.findall(r"[A-Za-z][A-Za-z0-9'-]{2,}", text) if w.lower() not in _STOPWORDS]
-    seen: list[str] = []
-    for w in words:
-        if w.lower() not in (s.lower() for s in seen):
-            seen.append(w)
-    longest = sorted(seen, key=len, reverse=True)
-    return [q for q in (" ".join(longest[:3]), " ".join(longest[:2])) if q]
-
-
-async def _gdelt_queries(question: MetaculusQuestion) -> list[str]:
-    data, _ = await chat_json(
-        HELPER_MODEL,
-        _GDELT_QUERY_TASK.format(question=question.question_text),
-        step="research: gdelt query",
-        max_tokens=300,
-    )
-    queries = [q.strip() for q in (data or {}).get("queries", []) if isinstance(q, str) and q.strip()]
-    return queries[:2] or _fallback_queries(question.question_text)
-
-
-async def _gdelt_search(client: httpx.AsyncClient, query: str) -> list[dict]:
-    params = {
-        "query": f"{query} sourcelang:english",
-        "mode": "ArtList",
-        "format": "json",
-        "maxrecords": "50",
-        "timespan": "3months",
-        "sort": "DateDesc",
-    }
-    async with _gdelt_lock:
-        try:
-            resp = await client.get(_GDELT_URL, params=params)
-        finally:
-            await asyncio.sleep(_GDELT_GAP_S)
-    # GDELT answers errors (bad query, rate limit) as plain text with status 200.
-    try:
-        data = json.loads(resp.text)
-    except json.JSONDecodeError:
-        logger.warning(f"GDELT refused {query!r}: {resp.text.strip()[:200]}")
-        return []
-    return [a for a in data.get("articles") or [] if a.get("url") and a.get("title")]
-
-
-def _format_gdelt(articles: list[dict]) -> str:
-    lines = []
-    for a in articles[:_GDELT_MAX_ARTICLES]:
-        seen = a.get("seendate", "")
-        date = f"{seen[:4]}-{seen[4:6]}-{seen[6:8]}" if len(seen) >= 8 else "date unknown"
-        lines.append(f"- {date} | {a.get('domain', '')} | {a['title'].strip()} | {a['url']}")
-    return "\n".join(lines)
-
-
-async def fetch_gdelt(question: MetaculusQuestion) -> str:
-    """Recent headlines from GDELT. Free and keyless, but titles only, no article text."""
-    try:
-        queries = await _gdelt_queries(question)
-        articles: dict[str, dict] = {}
-        async with httpx.AsyncClient(timeout=30) as client:
-            for query in queries:
-                for a in await _gdelt_search(client, query):
-                    articles.setdefault(a["url"], a)
-                if len(articles) >= _GDELT_MAX_ARTICLES:
-                    break
-    except Exception as e:
-        logger.warning(f"GDELT failed: {e}")
-        return ""
-    if not articles:
-        logger.warning(f"GDELT found no articles for {queries}")
-        return ""
-    ordered = sorted(articles.values(), key=lambda a: a.get("seendate", ""), reverse=True)
-    return f"Queries: {'; '.join(queries)}\n" + _format_gdelt(ordered)
-
-
-async def probe_gdelt() -> int:
-    """How many articles one fixed query returns, so a test run shows GDELT still answers."""
-    try:
-        async with httpx.AsyncClient(timeout=30) as client:
-            return len(await _gdelt_search(client, '"Federal Reserve" interest'))
-    except Exception as e:
-        logger.warning(f"GDELT probe failed: {e}")
-        return 0
-
-
 _BRIEF_TASK = """
 Write a research brief for a forecaster from the material above.
 
@@ -323,7 +203,6 @@ Rules:
   outlet or site, date and URL.
 - Put the most decision-relevant facts first.
 - Note where sources disagree or where information looks stale.
-- GDELT gives headlines only: report what a headline says, not what the article might add.
 
 Sections:
 ### Latest developments
@@ -336,14 +215,11 @@ Sections:
 
 async def run_research(question: MetaculusQuestion) -> str:
     asknews, web = await asyncio.gather(fetch_asknews(question), fetch_web(question))
-    gdelt = "" if (asknews or web) else await fetch_gdelt(question)
-    run_health.record_research(
-        question.page_url, asknews=bool(asknews), web=bool(web), gdelt=bool(gdelt)
-    )
-    if not (asknews or web or gdelt):
+    run_health.record_research(question.page_url, asknews=bool(asknews), web=bool(web))
+    if not (asknews or web):
         raise NoResearch(
-            "AskNews, web search and GDELT all returned nothing; skipped so no model "
-            "money is spent forecasting blind"
+            "AskNews and web search both returned nothing; skipped so no model money "
+            "is spent forecasting blind"
         )
 
     material = clean_indents(
@@ -358,8 +234,6 @@ async def run_research(question: MetaculusQuestion) -> str:
         """
     )
     material += f"\n\n## AskNews articles\n{asknews or '(none)'}\n\n## Web search\n{web or '(none)'}\n"
-    if gdelt:
-        material += f"\n## GDELT headlines (fallback: titles only)\n{gdelt}\n"
     result = await chat(HELPER_MODEL, _BRIEF_TASK, shared=material, step="research: brief", max_tokens=2500)
     if result.text.strip():
         return result.text

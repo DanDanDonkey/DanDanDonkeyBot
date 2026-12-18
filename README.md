@@ -10,14 +10,13 @@ the forecast. Where it can, the map estimates the answer by two routes (past cas
 and shows the gap. Claude and GPT argue about the judgments that matter most, and
 the map is checked against past cases from Wikipedia before it is posted. Research comes from
 **AskNews** and **web search** (the search model's own built-in search, through OpenRouter). If
-both come back empty, GDELT's free news index supplies
-recent headlines; if that is empty too, the question is skipped so no money goes on a blind
-forecast, and the next tournament run tries it again.
+both come back empty, the question is skipped so no money goes on a blind forecast, and the
+next tournament run tries it again.
 
 ```
 main.py          CLI (tournament / metaculus_cup / test_questions / postmortem)
 bot.py           ForecastBot adapter: research, then a map for every question type
-research.py      AskNews + web search (GDELT fallback), summarised into a brief with numbered sources
+research.py      AskNews + web search, summarised into a brief with numbered sources
 cases.py         Past cases and base rates from Wikipedia
 mapping.py       The pipeline: draft, critique, merge and drill-down, values, debate, calibration
 gmap.py          The map engine: distributions, formulas, pick(), correlations, simulation, checks
@@ -33,7 +32,7 @@ tests/           Engine tests and an end-to-end run with scripted model replies
 
 ```mermaid
 flowchart TD
-    Q["Open question"] --> R["Research<br/>AskNews + web search, in parallel<br/>GDELT if both empty; skip if all empty"]
+    Q["Open question"] --> R["Research<br/>AskNews + web search, in parallel<br/>skip the question if both empty"]
     R --> B["Brief with numbered sources<br/>helper model"]
     B --> C["Past cases from Wikipedia<br/>helper model picks reference classes"]
     C --> D["Draft map, following a worked example<br/>past cases as data, two routes<br/>Claude Sonnet 5.5"]
@@ -98,7 +97,7 @@ Names, not line numbers, so this table stays right as the code moves.
 
 | Box | File | Function or constant |
 |---|---|---|
-| Research | `research.py` | `fetch_asknews`, `fetch_web`, `fetch_gdelt`, `run_research`, `_BRIEF_TASK` |
+| Research | `research.py` | `fetch_asknews`, `fetch_web`, `run_research`, `_BRIEF_TASK` |
 | Past cases | `cases.py` | `find_past_cases`, `_CLASSES_TASK`, `_CASES_TASK` |
 | Map format the models write | `gmap.py` | `MAP_FORMAT_GUIDE`, `OUTPUT_RULES` |
 | Worked example | `examples.py` | `EXAMPLE_MAP`, `EXAMPLE_NOTES` |
@@ -147,10 +146,14 @@ poetry run python main.py --mode postmortem       # refresh resolutions, write p
 poetry run python -m unittest discover -s tests -t .
 ```
 
+`main.py` (tournament mode, every 20 minutes) forecasts new questions in the seasonal
+tournament and MiniBench once each. `--mode metaculus_cup` (every 2 days) does the same for the
+Metaculus Cup, which is practice for bots. Each run first reads the credit left on the
+OpenRouter key and stops below a floor: $40 for the Cup (`CUP_CREDIT_FLOOR_USD`) and $5 for the
+tournaments (`TOURNAMENT_CREDIT_FLOOR_USD`), so the prize tournaments keep first call on the credit.
+
 `--mode test_questions` picks one open binary, numeric, multiple choice and date question from the
-bot-testing area, forecasts without publishing, and fails if any forecast had no research, relied on GDELT
-alone, or had fewer than 2 models answering. It also sends GDELT one test query, since the
-fallback otherwise only runs on the day it is needed. Every run writes `reports/summary.md` (with links to each map page),
+bot-testing area, forecasts without publishing, and fails if any forecast had no research or fewer than 2 models answering. Every run writes `reports/summary.md` (with links to each map page),
 `reports/track_record.md`, and the map pages in `reports/maps/`. Download them from the run's
 artifacts and open the `.html` files in a browser.
 
