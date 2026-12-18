@@ -41,8 +41,10 @@ DEBATE_MODELS = {
 HELPER_MODEL = "anthropic/claude-haiku-5.5"
 # First try at fixing a map that failed validation (usually one bad formula or id).
 REPAIR_MODEL = HELPER_MODEL
-# Perplexity is called with its own key (the OpenRouter key can't reach it).
+# Perplexity: called with its own key if PERPLEXITY_API_KEY is set, otherwise through OpenRouter.
 PERPLEXITY_MODEL = "sonar"
+# The same search through OpenRouter, used when there is no direct Perplexity key.
+PERPLEXITY_OPENROUTER_MODEL = "perplexity/sonar"
 
 # Per-model request settings. Gemini 4 Hydrogen used its whole timeout at default
 # reasoning effort, so it runs at low effort with a longer timeout.
@@ -59,6 +61,7 @@ FALLBACK_PRICES = {
     "google/gemini-4-hydrogen": (1.5, 7.5),
     "anthropic/claude-haiku-5.5": (0.1, 0.5),
     "sonar": (1.0, 1.0),
+    "perplexity/sonar": (1.0, 1.0),
 }
 
 ###############################################################################

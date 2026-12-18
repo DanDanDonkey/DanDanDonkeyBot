@@ -18,6 +18,9 @@ from llm_calls import (
     FALLBACK_PRICES,
     HELPER_MODEL,
     PERPLEXITY_MODEL,
+    PERPLEXITY_OPENROUTER_MODEL,
+    _cost_from_response,
+    _openrouter,
     chat,
     check_budget,
     record_cost,
@@ -72,18 +75,59 @@ Give dates for everything. Do not give a probability.
 """
 
 
-async def fetch_perplexity(question: MetaculusQuestion) -> str:
-    key = os.environ.get("PERPLEXITY_API_KEY", "").strip()
-    if not key:
-        logger.warning("PERPLEXITY_API_KEY not set; skipping Perplexity")
-        return ""
-    from openai import AsyncOpenAI
+def _citations(resp) -> list[str]:
+    """Source URLs, as Perplexity returns them directly or as OpenRouter relays them."""
+    extra = getattr(resp, "model_extra", None) or {}
+    urls = extra.get("citations") or [
+        r.get("url") for r in (extra.get("search_results") or []) if isinstance(r, dict)
+    ]
+    if not urls and resp.choices:
+        message_extra = getattr(resp.choices[0].message, "model_extra", None) or {}
+        for a in message_extra.get("annotations") or []:
+            if isinstance(a, dict) and a.get("type") == "url_citation":
+                urls.append((a.get("url_citation") or {}).get("url"))
+    return [u for u in urls if u]
 
+
+async def _perplexity_via_openrouter(prompt: str) -> str:
+    """Perplexity Sonar through OpenRouter, for when there is no direct Perplexity key."""
+    check_budget()
+    try:
+        resp = await asyncio.wait_for(
+            _openrouter().chat.completions.create(
+                model=PERPLEXITY_OPENROUTER_MODEL,
+                messages=[{"role": "user", "content": prompt}],
+                max_tokens=2000,
+                extra_body={"usage": {"include": True}},
+            ),
+            timeout=120,
+        )
+    except Exception as e:
+        logger.warning(
+            f"Perplexity via OpenRouter failed: {e}. If OpenRouter refused the provider, "
+            "allow Perplexity in the OpenRouter key's provider settings."
+        )
+        return ""
+    record_cost("research: perplexity", _cost_from_response(PERPLEXITY_OPENROUTER_MODEL, resp.usage))
+    text = (resp.choices[0].message.content or "") if resp.choices else ""
+    urls = _citations(resp)
+    if text and urls:
+        text += "\n\nCitations:\n" + "\n".join(f"[{i}] {url}" for i, url in enumerate(urls, 1))
+    return text[:_PERPLEXITY_CAP]
+
+
+async def fetch_perplexity(question: MetaculusQuestion) -> str:
+    """Perplexity with its own key if there is one, otherwise through OpenRouter."""
     prompt = _PERPLEXITY_PROMPT.format(
         question=question.question_text,
         criteria=question.resolution_criteria or "",
         today=datetime.now().strftime("%Y-%m-%d"),
     )
+    key = os.environ.get("PERPLEXITY_API_KEY", "").strip()
+    if not key:
+        return await _perplexity_via_openrouter(prompt)
+    from openai import AsyncOpenAI
+
     check_budget()
     try:
         client = AsyncOpenAI(base_url="https://api.perplexity.ai", api_key=key, max_retries=1)
@@ -112,10 +156,7 @@ async def fetch_perplexity(question: MetaculusQuestion) -> str:
     record_cost("research: perplexity", cost)
 
     text = resp.choices[0].message.content or ""
-    extra_resp = getattr(resp, "model_extra", None) or {}
-    citations = extra_resp.get("citations") or [
-        r.get("url") for r in (extra_resp.get("search_results") or []) if isinstance(r, dict)
-    ]
+    citations = _citations(resp)
     if citations:
         text += "\n\nCitations:\n" + "\n".join(f"[{i}] {url}" for i, url in enumerate(citations, 1))
     return text[:_PERPLEXITY_CAP]

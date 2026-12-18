@@ -126,7 +126,8 @@ Repository secrets (Settings, Secrets and variables, Actions):
 
 - `METACULUS_TOKEN`: from https://www.metaculus.com/aib
 - `OPENROUTER_API_KEY`: all the map, debate and helper models
-- `PERPLEXITY_API_KEY`: called directly, since the OpenRouter key can't reach Perplexity
+- `PERPLEXITY_API_KEY` (optional): Perplexity's own key. Without it, Perplexity Sonar runs through
+  OpenRouter, which needs Perplexity allowed in the OpenRouter key's provider settings
 - `ASKNEWS_CLIENT_ID` and `ASKNEWS_SECRET` (or `ASKNEWS_CLIENT_SECRET`), or `ASKNEWS_API_KEY`
 
 Optional repository variables: `RUN_BUDGET_USD` (default 5) and `QUESTION_BUDGET_USD` (default 1.5).

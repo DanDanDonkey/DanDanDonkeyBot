@@ -321,6 +321,27 @@ class PipelineTest(unittest.TestCase):
         self.assertIn("Lessons from past postmortems", ctx)
 
 
+class PerplexityRouteTest(unittest.TestCase):
+    def test_no_direct_key_goes_through_openrouter_with_citations(self):
+        from types import SimpleNamespace
+        message = SimpleNamespace(content="Turnout rose [1].", model_extra={"annotations": [
+            {"type": "url_citation", "url_citation": {"url": "https://example.org/a"}}]})
+        resp = SimpleNamespace(choices=[SimpleNamespace(message=message)], model_extra={},
+                               usage=SimpleNamespace(model_extra={"cost": 0.006}, prompt_tokens=10, completion_tokens=10))
+        calls = {}
+
+        async def create(**kwargs):
+            calls.update(kwargs)
+            return resp
+
+        client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+        q = BinaryQuestion(question_text="Q?", page_url="https://www.metaculus.com/questions/1/", id_of_post=1, id_of_question=1)
+        with mock.patch.dict(os.environ, {"PERPLEXITY_API_KEY": ""}), mock.patch.object(research, "_openrouter", lambda: client):
+            text = asyncio.run(research.fetch_perplexity(q))
+        self.assertEqual(calls["model"], llm_calls.PERPLEXITY_OPENROUTER_MODEL)
+        self.assertIn("[1] https://example.org/a", text)
+
+
 class CostTest(unittest.TestCase):
     def _usage(self, **extra):
         from types import SimpleNamespace
