@@ -7,6 +7,7 @@ from typing import Optional
 import requests
 from forecasting_tools import GeneralLlm, MetaculusQuestion, clean_indents
 
+import run_health
 from llm_calls import (
     _EXTERNAL_DATA_CAP,
     _GDELT_CAP,
@@ -168,5 +169,8 @@ async def run_research(
     logger.info(
         f"Research for {question.page_url}: {len(brief)} chars "
         f"(gdelt={bool(gdelt_data)}, web={bool(web_data)}, community={bool(community)})"
+    )
+    run_health.record_research(
+        question.page_url, brief=bool(web_data), gdelt=bool(gdelt_data)
     )
     return brief

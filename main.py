@@ -26,6 +26,7 @@ from llm_calls import (
     get_researcher_llm,
     require_openrouter_key,
 )
+import run_health
 from postmortem import (
     choose_adaptive_alpha,
     compute_postmortem_stats,
@@ -209,6 +210,7 @@ if __name__ == "__main__":
     skip_previous = run_mode == "tournament"
 
     danbot = _build_bot(publish=publish, skip_previous=skip_previous)
+    run_health.reset()
     client = MetaculusClient()
     try:
         n_refreshed = refresh_resolutions(client)
@@ -261,4 +263,10 @@ if __name__ == "__main__":
 
     save_summary_report(forecast_reports)
     write_brier_tracker()
+    run_health.log_summary()
     danbot.log_report_summary(forecast_reports)
+
+    # Test mode exists to check the live pipeline, so a degraded run must fail it.
+    if run_mode == "test_questions" and (failed or run_health.problems()):
+        logger.error("Test run degraded: see the Health lines above.")
+        raise SystemExit(1)

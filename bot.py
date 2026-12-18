@@ -34,6 +34,7 @@ from ensemble import (
     run_forecast_ensemble,
 )
 from llm_calls import ENSEMBLE_MODELS
+import run_health
 from postmortem import log_prediction
 from research import extract_community_float, run_research as gather_research
 
@@ -122,6 +123,9 @@ class DanDanDonkeyBot(ForecastBot):
         result = await run_forecast_ensemble(
             prompt, question.question_text, community
         )
+        run_health.record_models(
+            question.page_url, len(result.model_probs), len(ENSEMBLE_MODELS)
+        )
         # Conditional sub-questions share their parent's URL and don't resolve like
         # ordinary binaries, so keep them out of the Brier tracker.
         if getattr(question, "conditional_type", None) is None:
@@ -192,6 +196,7 @@ class DanDanDonkeyBot(ForecastBot):
             """
         )
         texts = await gather_ensemble_texts(prompt)
+        self._record_answers(question, texts)
         parsed: list[PredictedOptionList] = []
         for name, text in texts.items():
             option_list = self._parse_multiple_choice(text, question)
@@ -302,6 +307,7 @@ class DanDanDonkeyBot(ForecastBot):
     ) -> ReasonedPrediction[NumericDistribution]:
         prompt = self._numeric_prompt(question, research)
         texts = await gather_ensemble_texts(prompt)
+        self._record_answers(question, texts)
         maps = [parsed for parsed in (parse_numeric_percentiles(t) for t in texts.values()) if parsed]
         averaged = average_percentile_maps(maps)
         if averaged:
@@ -386,6 +392,7 @@ class DanDanDonkeyBot(ForecastBot):
     ) -> ReasonedPrediction[NumericDistribution]:
         prompt = self._date_prompt(question, research)
         texts = await gather_ensemble_texts(prompt)
+        self._record_answers(question, texts)
         maps = [parsed for parsed in (parse_date_percentiles(t) for t in texts.values()) if parsed]
         if maps:
             keys: set[float] = set()
@@ -586,6 +593,11 @@ class DanDanDonkeyBot(ForecastBot):
             Never re-forecast the parent question.
             """
         )
+
+    @staticmethod
+    def _record_answers(question: MetaculusQuestion, texts: dict[str, str]) -> None:
+        answered = sum(1 for text in texts.values() if text.strip())
+        run_health.record_models(question.page_url, answered, len(ENSEMBLE_MODELS))
 
     @staticmethod
     def _format_text_ensemble(texts: dict[str, str]) -> str:

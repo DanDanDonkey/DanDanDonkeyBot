@@ -25,13 +25,23 @@ _SONAR_CAP = 4000
 # MODEL REGISTRY
 ###############################################################################
 
-RESEARCH_MODEL = "openrouter/google/gemini-4-hydrogen"
+RESEARCH_MODEL = "openrouter/openai/gpt-4o"
 PARSER_MODEL = "openrouter/openai/gpt-4o"
 
 ENSEMBLE_MODELS = {
     "GPT-4o": "openrouter/openai/gpt-4o",
     "Claude-Sonnet": "openrouter/anthropic/claude-sonnet-4.6",
     "Gemini": "openrouter/google/gemini-4-hydrogen",
+}
+
+# Per-model request settings. Gemini 4 Hydrogen is a reasoning model: at its default
+# effort it used the whole 180s timeout without answering, so ask for low effort
+# (OpenRouter's "reasoning" request field) and allow it longer.
+MODEL_SETTINGS: dict[str, dict] = {
+    "openrouter/google/gemini-4-hydrogen": {
+        "timeout": 300,
+        "extra_body": {"reasoning": {"effort": "low"}},
+    },
 }
 
 _llm_cache: dict[str, GeneralLlm] = {}
@@ -54,6 +64,8 @@ def get_cached_llm(
     allowed_tries: int = 2,
 ) -> GeneralLlm:
     require_openrouter_key()
+    settings = dict(MODEL_SETTINGS.get(model_id, {}))
+    timeout = max(timeout, settings.pop("timeout", timeout))
     cache_key = f"{model_id}|{temperature}|{timeout}|{max_tokens}|{allowed_tries}"
     llm = _llm_cache.get(cache_key)
     if llm is None:
@@ -63,6 +75,7 @@ def get_cached_llm(
             timeout=timeout,
             allowed_tries=allowed_tries,
             max_tokens=max_tokens,
+            **settings,
         )
         _llm_cache[cache_key] = llm
     return llm

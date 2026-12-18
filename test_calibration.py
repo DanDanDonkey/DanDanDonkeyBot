@@ -5,7 +5,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import main
 import postmortem
+import run_health
 from ensemble import (
     average_percentile_maps,
     parse_numeric_percentiles,
@@ -13,7 +15,7 @@ from ensemble import (
     run_forecast_ensemble,
 )
 from forecasting_tools import BinaryQuestion
-from research import extract_community_float
+from research import extract_community_float, run_research
 from llm_calls import EXTREMIZATION_ALPHA
 from postmortem import choose_adaptive_alpha, log_prediction, replay_prediction
 
@@ -181,6 +183,58 @@ class DebateRoundTests(unittest.TestCase):
         for name, prob in result.model_probs.items():
             self.assertAlmostEqual(prob, 0.22, msg=name)
         self.assertIn("Phase 2", result.reasoning)
+
+
+class RunHealthTests(unittest.TestCase):
+    """The live run that published a forecast with no research and 2/3 models must be flagged."""
+
+    def setUp(self):
+        run_health.reset()
+        self.tmp = tempfile.NamedTemporaryFile(suffix=".jsonl", delete=False)
+        self.tmp.close()
+        os.environ["DANDAN_POSTMORTEM_PATH"] = self.tmp.name
+        os.environ.setdefault("OPENROUTER_API_KEY", "test-key")
+        postmortem._alpha_cache = None
+
+    def tearDown(self):
+        run_health.reset()
+        os.environ.pop("DANDAN_POSTMORTEM_PATH", None)
+        postmortem._alpha_cache = None
+        os.remove(self.tmp.name)
+
+    def _question(self):
+        return BinaryQuestion(
+            question_text="Will X happen?",
+            page_url="https://www.metaculus.com/questions/1/x/",
+        )
+
+    def test_empty_research_is_a_problem(self):
+        class TimesOut:
+            async def invoke(self, prompt):
+                raise TimeoutError("researcher timed out")
+
+        with patch("research.fetch_gdelt_articles", return_value=""):
+            brief = asyncio.run(run_research(self._question(), researcher_llm=TimesOut()))
+        self.assertEqual(brief, "(No research retrieved.)")
+        self.assertTrue(any("research brief is empty" in p for p in run_health.problems()))
+
+    def test_one_model_answering_is_a_problem(self):
+        async def only_one(model_id, prompt, **kwargs):
+            return "Probability: 10%" if "gpt-4o" in model_id else ""
+
+        bot = main._build_bot(publish=False, skip_previous=False)
+        with patch("ensemble.call_model", side_effect=only_one):
+            asyncio.run(bot._run_forecast_on_binary(self._question(), "brief"))
+        self.assertTrue(any("only 1/3 models" in p for p in run_health.problems()))
+
+    def test_healthy_run_has_no_problems(self):
+        async def all_answer(model_id, prompt, **kwargs):
+            return "Probability: 10%"
+
+        bot = main._build_bot(publish=False, skip_previous=False)
+        with patch("ensemble.call_model", side_effect=all_answer):
+            asyncio.run(bot._run_forecast_on_binary(self._question(), "brief"))
+        self.assertEqual(run_health.problems(), [])
 
 
 if __name__ == "__main__":
