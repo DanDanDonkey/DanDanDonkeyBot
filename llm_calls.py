@@ -170,11 +170,22 @@ class LlmResult:
 
 
 def _cost_from_response(model: str, usage) -> float:
+    """What the call cost, wherever it is billed.
+
+    With a provider key added to OpenRouter (BYOK), OpenRouter's "cost" is only its
+    own fee, often 0; the provider bills the rest to that key, and OpenRouter reports
+    it as cost_details.upstream_inference_cost. Both count against the budget.
+    """
     if usage is None:
         return 0.0
     extra = getattr(usage, "model_extra", None) or {}
     cost = extra.get("cost")
-    if isinstance(cost, (int, float)):
+    details = extra.get("cost_details") or {}
+    upstream = details.get("upstream_inference_cost") if isinstance(details, dict) else None
+    if extra.get("is_byok"):
+        if isinstance(upstream, (int, float)):
+            return float(cost or 0) + float(upstream)
+    elif isinstance(cost, (int, float)):
         return float(cost)
     price_in, price_out = FALLBACK_PRICES.get(model, (2.0, 10.0))
     return (
@@ -217,9 +228,12 @@ async def chat(
     if "reasoning" in settings:
         extra_body["reasoning"] = settings["reasoning"]
     messages = build_messages(model, shared, task, system)
+    empty_from_length = False
 
     for attempt in range(attempts):
         check_budget()
+        if attempt and empty_from_length:
+            max_tokens *= 2  # the model spent its whole allowance reasoning; give it room
         try:
             resp = await asyncio.wait_for(
                 _openrouter().chat.completions.create(
@@ -240,7 +254,9 @@ async def chat(
         text = (resp.choices[0].message.content or "") if resp.choices else ""
         if text.strip():
             return LlmResult(text=text, model=model, cost=cost)
-        logger.warning(f"{step}: {model} returned no text (attempt {attempt + 1})")
+        finish = resp.choices[0].finish_reason if resp.choices else None
+        empty_from_length = finish == "length"
+        logger.warning(f"{step}: {model} returned no text (attempt {attempt + 1}, finish reason {finish})")
     return LlmResult(text="", model=model, cost=0.0)
 
 

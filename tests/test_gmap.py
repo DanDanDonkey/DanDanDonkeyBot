@@ -234,6 +234,27 @@ class ReferenceClassTest(unittest.TestCase):
         sim = gmap.simulate(m, "binary")
         self.assertIn("same evidence counted twice", " ".join(gmap.sanity_warnings(m, sim, "binary")))
 
+    def test_chance_turns_a_probability_into_events(self):
+        m = {"nodes": [
+            {"id": "p", "kind": "input", "dist": {"type": "probability", "p5": 0.2, "p95": 0.4}},
+            {"id": "days", "kind": "formula", "formula": "where(chance(p), 30, 200)"},
+            {"id": "fixed", "kind": "formula", "formula": "chance(0.25)"}],
+            "output": "days"}
+        sim = gmap.simulate(m, "date")
+        self.assertEqual(set(np.unique(sim.samples["days"])), {30.0, 200.0})
+        self.assertAlmostEqual(float(np.mean(sim.samples["days"] == 30)), float(sim.samples["p"].mean()), delta=0.02)
+        self.assertAlmostEqual(float(sim.samples["fixed"].mean()), 0.25, delta=0.02)
+
+    def test_routes_resting_on_one_shared_case_are_flagged(self):
+        m = {"nodes": [
+            {"id": "base", "kind": "input", "dist": {"type": "probability", "p5": 0.01, "p95": 0.06},
+             "past_cases": ["Ukraine martial law (current period)"]},
+            {"id": "chain", "kind": "input", "dist": {"type": "probability", "p5": 0.02, "p95": 0.08},
+             "past_cases": ["Ukraine martial law (current period)", "Ukraine martial law 2018"]},
+            {"id": "p_yes", "label": "P(yes)", "kind": "formula", "formula": "(base + chain) / 2"}],
+            "routes": ["base", "chain"], "output": "p_yes"}
+        self.assertEqual(gmap.shared_route_evidence(m)[1], ["ukraine martial law (current period)"])
+
     def test_worked_example_is_a_valid_map(self):
         import examples
         sim = gmap.simulate(examples.EXAMPLE_MAP, "binary")

@@ -321,6 +321,21 @@ class PipelineTest(unittest.TestCase):
         self.assertIn("Lessons from past postmortems", ctx)
 
 
+class CostTest(unittest.TestCase):
+    def _usage(self, **extra):
+        from types import SimpleNamespace
+        return SimpleNamespace(model_extra=extra, prompt_tokens=1000, completion_tokens=1000)
+
+    def test_byok_cost_includes_the_provider_bill(self):
+        usage = self._usage(cost=0, is_byok=True, cost_details={"upstream_inference_cost": 0.012})
+        self.assertAlmostEqual(llm_calls._cost_from_response("anthropic/claude-sonnet-5.5", usage), 0.012)
+
+    def test_plain_cost_and_fallback(self):
+        self.assertAlmostEqual(llm_calls._cost_from_response("x", self._usage(cost=0.003)), 0.003)
+        # BYOK with no upstream figure: estimate from tokens rather than count it as free
+        self.assertGreater(llm_calls._cost_from_response("anthropic/claude-sonnet-5.5", self._usage(cost=0, is_byok=True)), 0)
+
+
 class JsonExtractionTest(unittest.TestCase):
     def test_extracts_last_fenced_object_and_tolerates_trailing_commas(self):
         text = 'thinking {"a": 1}\n```json\n{"b": [1, 2,],}\n```'

@@ -62,7 +62,8 @@ MAP_FORMAT_GUIDE = """
 Node fields:
 - "role" (inputs only): "data" for a number read from a source or a past case (a count,
   a duration, a measured value); "judgment" for an estimate. Data nodes need "source"
-  and are not re-estimated by the other forecasters. A count you are unsure of can
+  and are not re-estimated by the other forecasters. A number you remember but cannot
+  point to in the research brief or the past cases is a judgment, not data. A count you are unsure of can
   still be data with a range. Judgment nodes need "assumption", "evidence" and "past_cases".
 - "section": the block of the map the node sits in, like "Past cases", "Route A: past
   cases", "Route B: mechanism", "Adjustments", "Result". "group": a column inside a
@@ -83,11 +84,14 @@ Input distributions ("dist"). Ranges are 90% intervals: p5 and p95.
 
 Formulas use node ids, numbers, + - * / ** and these functions:
 min, max, exp, log, sqrt, abs, clip(x, lo, hi), where(cond, a, b), floor, ceil, round,
-pick(a, b, c, ...) and mean(a, b, c, ...).
+pick(a, b, c, ...), mean(a, b, c, ...) and chance(p).
 - pick: each sample takes one of its arguments at random, with equal chance. Use it to
   combine past cases: the new case will behave like one of them, and we don't know which.
 - mean: the average of the arguments. It hides the spread between cases, so use it only
   to show the comparison, not to feed the forecast.
+- chance(p): 1 with probability p and 0 otherwise, drawn per sample. Use it to turn a
+  probability node into an event, for example "where(chance(p_deal), days_if_deal,
+  days_if_no_deal)". Do not build this from a uniform input yourself.
 Comparisons (>, <, >=, <=, ==) give 1 or 0, "and"/"or"/"not" work on those,
 and "a if cond else b" works too.
 
@@ -106,11 +110,15 @@ OUTPUT_RULES = {
     ),
     "numeric": (
         'Set "output" to one node id whose samples are the quantity the question asks '
-        "about, in the question's units."
+        "about, in the question's units. Never use a constant as a stand-in for "
+        "'outside the range'; give those outcomes their own spread."
     ),
     "date": (
         'Set "output" to one node id whose samples are the number of DAYS AFTER TODAY '
-        "when the event happens (today's date is given above)."
+        "when the event happens (today's date is given above). If the event may not "
+        "happen within the question's range, still say when it would happen: give the "
+        "later dates their own spread (for example a lognormal delay after the range "
+        "ends). A constant such as 400 piles all of that probability onto one day."
     ),
     "multiple_choice": (
         'Instead of "output", set "outputs" to an object mapping EVERY option name '
@@ -128,7 +136,7 @@ _ALLOWED_FUNCS = {
     "ceil": np.ceil,
     "round": np.round,
 }
-_RESERVED = set(_ALLOWED_FUNCS) | {"min", "max", "clip", "where", "pick", "mean", "and", "or", "not", "if", "else"}
+_RESERVED = set(_ALLOWED_FUNCS) | {"min", "max", "clip", "where", "pick", "mean", "chance", "and", "or", "not", "if", "else"}
 ROLES = {"data", "judgment"}
 # Units whose samples can never be negative.
 NONNEGATIVE_UNITS = {
@@ -418,6 +426,13 @@ def _eval(node: ast.AST, env: dict[str, np.ndarray], rng: np.random.Generator):
             if len(args) != 3:
                 raise MapError("where needs 3 arguments: where(cond, a, b)")
             return np.where(_truth(args[0]), args[1], args[2])
+        if name == "chance":
+            if len(args) != 1:
+                raise MapError("chance takes 1 argument: chance(p)")
+            p = np.clip(np.asarray(args[0], dtype=float), 0, 1)
+            # a constant p still needs one draw per sample
+            size = np.size(p) if np.ndim(p) else max((np.size(v) for v in env.values()), default=1)
+            return (rng.random(size) < p).astype(float)
         if name in ("pick", "mean"):
             if len(args) < 2:
                 raise MapError(f"{name} needs at least 2 arguments")
@@ -758,7 +773,11 @@ def shared_route_evidence(m: dict) -> tuple[list[str], list[str]]:
         return inputs, cases
 
     (ia, ca), (ib, cb) = evidence(a), evidence(b)
-    return sorted(ia & ib), sorted(ca & cb)
+    shared_cases = ca & cb
+    # A case or two in common is normal; flag when it is most of one route's evidence.
+    if shared_cases and len(shared_cases) * 2 < min(len(ca), len(cb)):
+        shared_cases = set()
+    return sorted(ia & ib), sorted(shared_cases)
 
 
 def sanity_warnings(m: dict, result: SimResult, question_type: str, route_gap: float = 0.15) -> list[str]:
@@ -778,7 +797,7 @@ def sanity_warnings(m: dict, result: SimResult, question_type: str, route_gap: f
     routes = m.get("routes")
     if routes:
         shared_inputs, shared_cases = shared_route_evidence(m)
-        if shared_inputs or len(shared_cases) >= 2:
+        if shared_inputs or shared_cases:
             parts = []
             if shared_inputs:
                 parts.append("inputs " + ", ".join(shared_inputs))

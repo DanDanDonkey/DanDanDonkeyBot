@@ -930,6 +930,14 @@ def reasoning_markdown(fc: MapForecast) -> str:
         f"Built from a probability map with {len(m['nodes'])} nodes ({len(gmap.judgment_nodes(m))} judgments, "
         f"{len(gmap.input_nodes(m)) - len(gmap.judgment_nodes(m))} data points), simulated {gmap.N_SAMPLES:,} times.",
     ]
+    if fc.spec.qtype == "binary":
+        raw = float(np.clip(sim.output_values, 0, 1).mean())
+        if raw < 0.01 or raw > 0.99:
+            lines.append(
+                f"The map itself gives {raw * 100:.2g}%. The posted forecast is held at "
+                f"{gmap.binary_probability(sim) * 100:.0f}%, the bot's limit, because a map "
+                "this confident is more likely to be missing a path than to be right."
+            )
     if rec.get("routes"):
         lines.append("Routes: " + "; ".join(
             f"{by_id[k].get('label', k)}: {_route_text(v, fc.spec)}" for k, v in rec["routes"].items()

@@ -255,19 +255,20 @@ tests = ["mypy (>=1.14.0)", "pytest", "pytest-asyncio"]
 
 [[package]]
 name = "asknews"
-version = "0.13.7"
+version = "0.14.10"
 description = "Python SDK for AskNews"
 optional = false
 python-versions = ">=3.8"
 groups = ["main"]
 files = [
-    {file = "asknews-0.13.7-py3-none-any.whl", hash = "sha256:1d0f834b12cd0cd8ab13fd50b42f6062ad0f6ed10005f6a27d22bd7f9534ee15"},
+    {file = "asknews-0.14.10-py3-none-any.whl", hash = "sha256:7954b1403711dd81dc0f17c2c7382c0edea21298b85e71996b2996cf193fa9b4"},
 ]
 
 [package.dependencies]
 asgiref = ">=3.7.2"
+certifi = ">=2026.10.19"
 crontab = ">=1.0.1"
-cryptography = ">=40.0.0,<45.0.5"
+cryptography = ">=40.0.0,<49.0.1"
 httpx = ">=0.27.2,<0.29.0"
 orjson = ">=3.9.10"
 pydantic = {version = ">=2.10.4", extras = ["email"]}
@@ -314,14 +315,14 @@ files = [
 
 [[package]]
 name = "certifi"
-version = "2025.11.12"
+version = "2026.11.20"
 description = "Python package for providing Mozilla's CA Bundle."
 optional = false
 python-versions = ">=3.7"
 groups = ["main"]
 files = [
-    {file = "certifi-2025.11.12-py3-none-any.whl", hash = "sha256:97de8790030bbd5c2d96b7ec782fc2f7820ef8dba6db909ccf95449f2d062d4b"},
-    {file = "certifi-2025.11.12.tar.gz", hash = "sha256:d8ab5478f2ecd78af242878415affce761ca6bc54a22a27e026d7c25357c3316"},
+    {file = "certifi-2026.11.20-py3-none-any.whl", hash = "sha256:7422df25243767b9877031a2248cb14d09ddac9beee846f4cef3d5c9191d488f"},
+    {file = "certifi-2026.11.20.tar.gz", hash = "sha256:af1cb240a8133f105aa52684a3a3258339d7f2fd0bd4e2812698ff5cf5588c4e"},
 ]
 
 [[package]]
@@ -3976,4 +3977,4 @@ type = ["pytest-mypy"]
 [metadata]
 lock-version = "2.1"
 python-versions = "^3.11"
-content-hash = "b16a15f0c54127009e74d64b41cc0870ce6bbad32f393143a9058aad93cbb121"
+content-hash = "a473f953af145e1c94d1dad4936a5793239310535f90f84ffb5f1785842065d1"
