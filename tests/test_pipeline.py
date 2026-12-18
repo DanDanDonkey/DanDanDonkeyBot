@@ -325,10 +325,19 @@ class PipelineTest(unittest.TestCase):
 class WebSearchRouteTest(unittest.TestCase):
     def test_no_perplexity_key_uses_native_search_with_citations(self):
         from types import SimpleNamespace
-        message = SimpleNamespace(content="Turnout rose [1].", model_extra={"annotations": [
-            {"type": "url_citation", "url_citation": {"url": "https://example.org/a"}}]})
-        resp = SimpleNamespace(choices=[SimpleNamespace(message=message)], model_extra={},
-                               usage=SimpleNamespace(model_extra={"cost": 0.006}, prompt_tokens=10, completion_tokens=10))
+
+        from openai.types.chat import ChatCompletion
+        # A real SDK object: annotations arrive as a typed field, not in model_extra
+        # (a dict-shaped fake hid exactly that bug).
+        resp = ChatCompletion.model_validate({
+            "id": "x", "object": "chat.completion", "created": 0, "model": llm_calls.SEARCH_MODEL,
+            "choices": [{"index": 0, "finish_reason": "stop", "message": {
+                "role": "assistant", "content": "Turnout rose [1].",
+                "annotations": [{"type": "url_citation", "url_citation": {
+                    "url": "https://example.org/a", "title": "A", "start_index": 0, "end_index": 5}}]}}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20, "cost": 0.006,
+                      "server_tool_use": {"web_search_requests": 2}},
+        })
         calls = {}
 
         async def create(**kwargs):

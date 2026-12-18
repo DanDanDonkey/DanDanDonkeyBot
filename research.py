@@ -90,16 +90,29 @@ Give dates for everything. Do not give a probability.
 
 
 def _citations(resp) -> list[str]:
-    """Source URLs, as Perplexity returns them directly or as OpenRouter relays them."""
+    """Source URLs, as Perplexity returns them directly or as OpenRouter relays them.
+
+    The openai SDK parses OpenRouter's url_citation annotations into a typed
+    `message.annotations` field (objects, not dicts), so read both shapes.
+    """
     extra = getattr(resp, "model_extra", None) or {}
-    urls = extra.get("citations") or [
+    urls = list(extra.get("citations") or [
         r.get("url") for r in (extra.get("search_results") or []) if isinstance(r, dict)
-    ]
+    ])
     if not urls and resp.choices:
-        message_extra = getattr(resp.choices[0].message, "model_extra", None) or {}
-        for a in message_extra.get("annotations") or []:
-            if isinstance(a, dict) and a.get("type") == "url_citation":
-                urls.append((a.get("url_citation") or {}).get("url"))
+        message = resp.choices[0].message
+        annotations = getattr(message, "annotations", None) or (
+            (getattr(message, "model_extra", None) or {}).get("annotations") or []
+        )
+        for a in annotations:
+            if isinstance(a, dict):
+                kind, cite = a.get("type"), a.get("url_citation") or {}
+                url = cite.get("url") if isinstance(cite, dict) else None
+            else:
+                kind, cite = getattr(a, "type", None), getattr(a, "url_citation", None)
+                url = getattr(cite, "url", None)
+            if kind == "url_citation" and url:
+                urls.append(url)
     return [u for u in urls if u]
 
 
@@ -127,9 +140,13 @@ async def _native_web_search(prompt: str) -> str:
     except Exception as e:
         logger.warning(f"Web search via OpenRouter failed: {e}")
         return ""
-    record_cost("research: web search", _cost_from_response(SEARCH_MODEL, resp.usage))
+    cost = _cost_from_response(SEARCH_MODEL, resp.usage)
+    record_cost("research: web search", cost)
     text = (resp.choices[0].message.content or "") if resp.choices else ""
     urls = list(dict.fromkeys(_citations(resp)))
+    tool_use = ((getattr(resp.usage, "model_extra", None) or {}).get("server_tool_use") or {}) if resp.usage else {}
+    searches = tool_use.get("web_search_requests") if isinstance(tool_use, dict) else None
+    logger.info(f"Web search: {searches if searches is not None else '?'} searches, {len(urls)} sources, ${cost:.3f}")
     if not urls:
         logger.warning("Web search returned no citations; treating it as no research")
         return ""
