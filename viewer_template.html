@@ -1,0 +1,300 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>__TITLE__</title>
+<style>
+  :root { --bg:#e4e7eb; --grid:#d3d8de; --card:#fff; --formula:#f1f3f6; --ink:#1d2433; --label:#5f6f86;
+          --muted:#7b8798; --line:#8b9bb3; --judgment:#3b74d6; --data:#98a2b3; --hot:#e8590c; --hist:#cfe0f5; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:14px/1.45 "Lato", system-ui, -apple-system, "Segoe UI", sans-serif; background:var(--bg); color:var(--ink); }
+  header { padding:18px 28px 14px; background:#fff; border-bottom:1px solid var(--grid); }
+  header h1 { font-size:18px; margin:0 0 6px; font-weight:600; }
+  header .forecast { font-size:24px; font-weight:700; }
+  header .routes { font-size:14px; color:var(--label); margin-top:4px; }
+  header a { color:var(--judgment); }
+  .meta { color:var(--muted); font-size:13px; margin-top:4px; }
+  .legend { color:var(--muted); font-size:12.5px; padding:10px 28px; background:#f6f7f9; border-bottom:1px solid var(--grid); }
+  .legend i { display:inline-block; width:14px; height:12px; border-radius:2px; margin:0 4px 0 14px; vertical-align:-1px; border:1px solid var(--grid); }
+  #wrap { overflow:auto; }
+  #board { position:relative; margin:0; }
+  #arrows { position:absolute; left:0; top:0; pointer-events:none; overflow:visible; z-index:0; }
+  .sec-label { position:absolute; left:18px; width:150px; font-weight:700; font-size:13.5px; color:#3d4b63;
+               text-transform:uppercase; letter-spacing:.02em; line-height:1.3; }
+  .sec-line { position:absolute; left:0; right:0; border-top:1px dashed var(--grid); }
+  .group-head { position:absolute; font-weight:700; font-size:13.5px; color:#3d4b63; max-width:420px; }
+  .sec-vline { position:absolute; border-left:1px dashed #b4bcc8; }
+  .card { position:absolute; background:var(--card); padding:8px 10px 0; cursor:pointer; overflow:hidden; z-index:1;
+          border:1px solid #fff; }
+  .card.formula { background:var(--formula); border-color:var(--formula); }
+  .card.judgment { box-shadow:inset 3px 0 0 var(--judgment); }
+  .card.contested { box-shadow:inset 3px 0 0 var(--hot); }
+  .card.output .value { font-weight:700; }
+  .card.output { border-color:#1d2433; }
+  .card.selected { outline:3px solid rgba(59,116,214,.45); }
+  .card .label { color:var(--label); font-size:12.5px; line-height:1.25; max-height:47px; overflow:hidden; padding-right:14px; }
+  .card .value { font-size:23px; font-weight:300; margin-top:3px; position:relative; z-index:1; }
+  .card .range { color:var(--muted); font-size:11.5px; position:relative; z-index:1; }
+  .card svg.hist { position:absolute; left:0; bottom:0; z-index:0; }
+  .card .note { position:absolute; right:7px; top:7px; width:13px; height:11px; border-radius:3px; background:#b9c3d1; }
+  .card .note:after { content:""; position:absolute; left:3px; bottom:-4px; border:3px solid transparent; border-top-color:#b9c3d1; }
+  .card .tag { position:absolute; right:7px; bottom:4px; font-size:10px; color:var(--muted); z-index:1; }
+  .card .tag.hot { color:var(--hot); font-weight:700; }
+  .infl { position:absolute; left:0; bottom:0; height:3px; background:var(--judgment); z-index:1; }
+  #detail { position:fixed; right:0; top:0; bottom:0; width:430px; max-width:92vw; background:#fff; border-left:1px solid var(--grid);
+            padding:20px; overflow-y:auto; transform:translateX(100%); transition:transform .15s; z-index:5; }
+  #detail.open { transform:none; }
+  #detail h3 { margin:0 0 8px; font-size:16px; }
+  #detail .close { float:right; cursor:pointer; color:var(--muted); border:0; background:none; font-size:18px; }
+  .sec { padding:0 28px 28px; max-width:1100px; }
+  .sec h2 { font-size:15px; margin:22px 0 8px; }
+  .box { background:#fff; border:1px solid var(--grid); border-radius:6px; padding:12px 14px; }
+  .box p, .box li { margin:4px 0; }
+  .flag { color:var(--hot); }
+  details summary { cursor:pointer; color:var(--judgment); }
+  pre { white-space:pre-wrap; font-size:12.5px; }
+  table { border-collapse:collapse; width:100%; font-size:13px; }
+  td, th { border-bottom:1px solid #eef2f6; padding:5px 6px; text-align:left; vertical-align:top; }
+  code { font-size:12.5px; background:#f2f4f7; padding:1px 4px; border-radius:3px; }
+</style>
+</head>
+<body>
+<header>
+  <h1 id="title"></h1>
+  <div class="forecast" id="forecast"></div>
+  <div class="routes" id="routes"></div>
+  <div class="meta" id="meta"></div>
+</header>
+<div class="legend">
+  <i style="background:#fff;box-shadow:inset 3px 0 0 var(--judgment)"></i>judgment (estimated, debated if it matters)
+  <i style="background:#fff"></i>data (from a source or past case)
+  <i style="background:var(--formula)"></i>formula
+  <i style="background:#fff;box-shadow:inset 3px 0 0 var(--hot)"></i>debated
+  &nbsp;&middot;&nbsp; blue bar under a judgment = share of the forecast's spread it explains. Click a card for details.
+</div>
+<div id="wrap"><div id="board"><svg id="arrows"></svg></div></div>
+<div class="sec" id="sections"></div>
+<aside id="detail"><button class="close" onclick="closeDetail()">&times;</button><div id="detail-body"></div></aside>
+<script id="data" type="application/json">__DATA__</script>
+<script>
+const R = JSON.parse(document.getElementById('data').textContent);
+const M = R.final_map, Q = R.question, STATS = R.node_stats, HIST = R.histograms, SENS = R.sensitivity || {};
+const L = R._layout, DEPS = L.deps;
+const contested = new Set((R.contested || []).map(c => c.node));
+const outputs = new Set(Q.type === 'multiple_choice' ? Object.values(M.outputs || {}) : [M.output]);
+const byId = Object.fromEntries(M.nodes.map(n => [n.id, n]));
+const W = 196, H = 118, GX = 26, GY = 22, GUTTER = 190, TOP = 24, SEC_GAP = 34, HEAD = 30;
+
+function el(tag, attrs = {}, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) { if (k === 'class') e.className = v; else e.setAttribute(k, v); }
+  for (const k of kids) if (k != null) e.append(k instanceof Node ? k : document.createTextNode(String(k)));
+  return e;
+}
+const role = n => n.kind === 'formula' ? 'formula' : (n.role === 'data' ? 'data' : 'judgment');
+function isProb(n) {
+  const s = STATS[n.id], u = (n.unit || '').toLowerCase();
+  if (s.p5 < -1e-9 || s.p95 > 1 + 1e-9) return false;
+  if (u === 'probability' || u === 'share') return true;
+  if (n.kind === 'input' && ['probability', 'bernoulli'].includes(n.dist.type)) return true;
+  if (outputs.has(n.id) && (Q.type === 'binary' || Q.type === 'multiple_choice')) return true;
+  return /^P\(/.test(n.label || '');
+}
+function fmt(x) {
+  const a = Math.abs(x);
+  if (a === 0) return '0';
+  for (const [v, s] of [[1e12, 'T'], [1e9, 'B'], [1e6, 'M'], [1e3, 'K']])
+    if (a >= v) return Number((x / v).toPrecision(2)) + s;
+  if (a >= 100) return String(Math.round(x));
+  if (a >= 1e-3) return String(Number(x.toPrecision(2)));
+  return x.toExponential(1);
+}
+function pct(x) { const v = x * 100; return (Math.abs(v) < 10 ? v.toFixed(1) : v.toFixed(0)) + '%'; }
+function fmtv(n, x) {
+  if ((n.unit || '').toLowerCase() === 'points') return (x * 100).toFixed(1) + ' pts';
+  return isProb(n) ? pct(x) : fmt(x);
+}
+function distText(d) {
+  if (!d) return '';
+  switch (d.type) {
+    case 'point': return fmt(d.value);
+    case 'normal': case 'lognormal': return `${d.type}, 90% range ${fmt(d.p5)} to ${fmt(d.p95)}`;
+    case 'probability': return `${pct(d.p5)} to ${pct(d.p95)}`;
+    case 'bernoulli': return `event, ${pct(d.p)} chance`;
+    case 'uniform': return `flat ${fmt(d.low)} to ${fmt(d.high)}`;
+    case 'mixture': return 'mixture of ' + d.components.length;
+  }
+  return d.type;
+}
+function hist(h) {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg'), ht = 34;
+  svg.setAttribute('width', W); svg.setAttribute('height', ht); svg.setAttribute('class', 'hist');
+  const c = h.counts, mx = Math.max(...c, 1), bw = W / c.length;
+  c.forEach((v, i) => {
+    const r = document.createElementNS('http://www.w3.org/2000/svg', 'rect'), hh = v ? Math.max(1, (v / mx) * ht) : 0;
+    r.setAttribute('x', i * bw); r.setAttribute('y', ht - hh); r.setAttribute('width', Math.max(1, bw - 0.6)); r.setAttribute('height', hh);
+    r.setAttribute('fill', 'var(--hist)'); svg.append(r);
+  });
+  return svg;
+}
+
+// header
+document.title = Q.title;
+document.getElementById('title').append(Q.url ? el('a', {href: Q.url}, Q.title) : Q.title);
+document.getElementById('forecast').textContent = R.final_forecast;
+if (R.routes) {
+  const parts = Object.entries(R.routes).map(([id, v]) => `${(byId[id] || {}).label || id}: ${Q.type === 'binary' || Q.type === 'multiple_choice' ? pct(v) : 'median ' + fmt(v)}`);
+  document.getElementById('routes').textContent = 'Two routes · ' + parts.join(' · ');
+}
+document.getElementById('meta').textContent =
+  `${Q.type.replace('_', ' ')} question · made ${Q.today.slice(0, 10)} · ${M.nodes.length} nodes` +
+  (R.cost_usd != null ? ` · model cost $${R.cost_usd.toFixed(2)}` : '') +
+  (Q.type === 'date' ? ' · values are days after the forecast date' : '') +
+  (Q.unit ? ` · unit: ${Q.unit}` : '');
+
+// grid: bands of sections stacked; labels in the left gutter, or above each section
+// when a band holds two side by side; group names (past cases) as column headers
+const board = document.getElementById('board'), cards = {}, rowY = {};
+const colX = c => GUTTER + c * (W + GX);
+let y = TOP, maxCol = 0;
+L.bands.forEach((band, i) => {
+  if (i) { y += SEC_GAP; const ln = el('div', {class: 'sec-line'}); ln.style.top = (y - SEC_GAP / 2) + 'px'; board.append(ln); }
+  const side = band.sections.length > 1;
+  if (!side) { const label = el('div', {class: 'sec-label'}, band.sections[0].name); label.style.top = y + 'px'; board.append(label); }
+  const heads = [];
+  band.sections.forEach(s => {
+    if (side) heads.push([s.col, s.name.toUpperCase(), 'sec-head']);
+    s.groups.forEach(([col, name]) => heads.push([col, name, 'group-head']));
+  });
+  if (heads.length) {
+    const sideHeads = heads.filter(h => h[2] === 'sec-head'), groupHeads = heads.filter(h => h[2] === 'group-head');
+    for (const list of [sideHeads, groupHeads]) {
+      if (!list.length) continue;
+      list.forEach(([col, name]) => { const g = el('div', {class: 'group-head'}, name); g.style.left = colX(col) + 'px'; g.style.top = (y + 4) + 'px'; board.append(g); });
+      y += HEAD;
+    }
+  }
+  if (side) band.sections.slice(1).forEach(s => {
+    const v = el('div', {class: 'sec-vline'}); v.style.left = (colX(s.col) - GX / 2) + 'px'; v.style.top = (y - HEAD - 6) + 'px';
+    v.style.height = (band.rows * (H + GY) + HEAD) + 'px'; board.append(v);
+  });
+  for (let r = band.row; r < band.row + band.rows; r++) { rowY[r] = y; y += H + GY; }
+});
+for (const n of M.nodes) {
+  const [r, c] = L.pos[n.id], s = STATS[n.id];
+  maxCol = Math.max(maxCol, c);
+  const cls = ['card', role(n), outputs.has(n.id) ? 'output' : '', contested.has(n.id) ? 'contested' : ''].join(' ');
+  const shown = (n.kind === 'input' && n.dist.type === 'bernoulli') || isProb(n) ? s.mean : s.p50;
+  const card = el('div', {class: cls, id: 'card-' + n.id, title: n.id},
+    el('div', {class: 'label'}, n.label || n.id),
+    el('div', {class: 'value'}, fmtv(n, shown)),
+    el('div', {class: 'range'}, Math.abs(s.p95 - s.p5) > 1e-12 ? `${fmtv(n, s.p5)} to ${fmtv(n, s.p95)}` : ''),
+    HIST[n.id].counts.length > 1 ? hist(HIST[n.id]) : null);
+  if (n.evidence || n.source || n.assumption) card.append(el('div', {class: 'note'}));
+  if (contested.has(n.id)) card.append(el('div', {class: 'tag hot'}, 'debated'));
+  else if (role(n) === 'data') card.append(el('div', {class: 'tag'}, 'data'));
+  if (role(n) === 'judgment') {
+    const bar = el('div', {class: 'infl', title: `explains ${(100 * (SENS[n.id] || 0)).toFixed(0)}% of the spread`});
+    bar.style.width = Math.round(W * Math.min(1, SENS[n.id] || 0)) + 'px'; card.append(bar);
+  }
+  Object.assign(card.style, {left: (GUTTER + c * (W + GX)) + 'px', top: rowY[r] + 'px', width: W + 'px', height: H + 'px'});
+  card.onclick = () => showDetail(n.id);
+  cards[n.id] = card; board.append(card);
+}
+board.style.width = (GUTTER + (maxCol + 1) * (W + GX) + 40) + 'px';
+board.style.height = (y + 10) + 'px';
+Object.assign(board.style, {backgroundImage: 'linear-gradient(to right, var(--grid) 1px, transparent 1px)',
+  backgroundSize: `${W + GX}px 100%`, backgroundPosition: `${GUTTER - GX / 2}px 0`});
+
+// straight arrows from edge to edge, like Guesstimate
+function edgePoint(box, tx, ty) {
+  const cx = box.x + box.w / 2, cy = box.y + box.h / 2, dx = tx - cx, dy = ty - cy;
+  if (!dx && !dy) return [cx, cy];
+  const sx = dx ? (box.w / 2) / Math.abs(dx) : Infinity, sy = dy ? (box.h / 2) / Math.abs(dy) : Infinity, t = Math.min(sx, sy);
+  return [cx + dx * t, cy + dy * t];
+}
+function drawArrows() {
+  const svg = document.getElementById('arrows');
+  svg.setAttribute('width', board.offsetWidth); svg.setAttribute('height', board.offsetHeight);
+  svg.innerHTML = '<defs><marker id="ah" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto"><path d="M0,0 L9,4.5 L0,9 z" fill="#8b9bb3"/></marker></defs>';
+  const box = id => { const c = cards[id]; return {x: c.offsetLeft, y: c.offsetTop, w: c.offsetWidth, h: c.offsetHeight}; };
+  for (const [to, froms] of Object.entries(DEPS)) for (const from of froms) {
+    const a = box(from), b = box(to);
+    const [x1, y1] = edgePoint(a, b.x + b.w / 2, b.y + b.h / 2), [x2, y2] = edgePoint(b, a.x + a.w / 2, a.y + a.h / 2);
+    const p = document.createElementNS('http://www.w3.org/2000/svg', 'line');
+    Object.entries({x1, y1, x2, y2, stroke: '#8b9bb3', 'stroke-width': 1.6, 'marker-end': 'url(#ah)'}).forEach(([k, v]) => p.setAttribute(k, v));
+    svg.append(p);
+  }
+}
+drawArrows();
+
+function showDetail(id) {
+  const n = byId[id], body = document.getElementById('detail-body');
+  Object.values(cards).forEach(c => c.classList.remove('selected')); cards[id].classList.add('selected');
+  body.innerHTML = '';
+  body.append(el('h3', {}, n.label || n.id), el('p', {class: 'meta'},
+    [`id: ${n.id}`, role(n), n.unit ? `unit: ${n.unit}` : '', n.section ? `section: ${n.section}` : '', n.group ? `column: ${n.group}` : '',
+     role(n) === 'judgment' ? `explains ${(100 * (SENS[n.id] || 0)).toFixed(0)}% of the spread` : ''].filter(Boolean).join(' · ')));
+  if (n.kind === 'formula') body.append(el('p', {}, el('b', {}, 'Formula: '), el('code', {}, n.formula)));
+  else body.append(el('p', {}, el('b', {}, 'Value: '), distText(n.dist)));
+  const s = STATS[n.id];
+  body.append(el('p', {}, el('b', {}, 'Simulated: '), `median ${fmtv(n, s.p50)}, mean ${fmtv(n, s.mean)}, 90% range ${fmtv(n, s.p5)} to ${fmtv(n, s.p95)}`));
+  if (n.source) body.append(el('p', {}, el('b', {}, 'Source: '), n.source));
+  if (n.assumption) body.append(el('p', {}, el('b', {}, 'Assumption: '), n.assumption));
+  if (n.evidence) body.append(el('p', {}, el('b', {}, 'Evidence: '), n.evidence));
+  if ((n.past_cases || []).length) body.append(el('p', {}, el('b', {}, 'Past cases: '), n.past_cases.join('; ')));
+  const usedBy = Object.entries(DEPS).filter(([, f]) => f.includes(id)).map(([t]) => (byId[t].label || t));
+  if (usedBy.length) body.append(el('p', {}, el('b', {}, 'Feeds: '), usedBy.join('; ')));
+  for (const [title, vals] of [["Each model's value", R.values_round1], ['After debate', R.values_after_debate]]) {
+    if (!vals) continue;
+    const rows = Object.entries(vals).filter(([, v]) => v[id]);
+    if (!rows.length) continue;
+    const t = el('table', {}, el('tr', {}, el('th', {}, 'Model'), el('th', {}, 'Value'), el('th', {}, 'Why')));
+    rows.forEach(([name, v]) => t.append(el('tr', {}, el('td', {}, name), el('td', {}, distText(v[id].dist)), el('td', {}, v[id].why))));
+    body.append(el('p', {}, el('b', {}, title)), t);
+  }
+  const deb = (R.contested || []).find(c => c.node === id);
+  if (deb) {
+    body.append(el('p', {}, el('b', {}, "Forecast with each model's value: ")));
+    const ul = el('ul'); Object.entries(deb.forecast_by_model).forEach(([k, v]) => ul.append(el('li', {}, `${k}: ${v}`))); body.append(ul);
+  }
+  document.getElementById('detail').classList.add('open');
+}
+function closeDetail() { document.getElementById('detail').classList.remove('open'); Object.values(cards).forEach(c => c.classList.remove('selected')); }
+
+// sections under the board
+const S = document.getElementById('sections');
+function section(title, ...kids) { S.append(el('h2', {}, title), el('div', {class: 'box'}, ...kids)); }
+function list(items) { const ul = el('ul'); items.forEach(i => ul.append(el('li', {}, i))); return ul; }
+
+if (Q.type === 'multiple_choice' && R.option_probs)
+  section('Option probabilities', list(Object.entries(R.option_probs).map(([o, p]) => `${o}: ${pct(p)}`)));
+const drill = R.drilldown || {};
+section('How the forecast moved', list([
+  `Draft map: ${R.draft_forecast}`,
+  drill.forecast_after ? `After critiques and drill-down: ${drill.forecast_after}` : null,
+  `After combining the three models' values: ${R.combined_forecast}`,
+  R.debated_forecast ? `After debate: ${R.debated_forecast}` : 'No debate round: the models agreed on the influential judgments.',
+  `After calibration: ${R.final_forecast}`].filter(Boolean)));
+if ((drill.expanded || []).length)
+  section('Drill-down', list(drill.expanded.map(e => `${(byId[e.node] || {}).label || e.node}: ${e.expanded ? 'broken into parts' : 'left whole'}. ${e.why || ''}`)));
+if (Object.keys(R.debate_arguments || {}).length)
+  section('Debate', ...Object.entries(R.debate_arguments).map(([k, v]) => el('p', {}, el('b', {}, k + ': '), v)));
+const cal = R.calibration || {};
+section('Calibration against past cases',
+  cal.check && cal.check.base_rate != null ? el('p', {}, el('b', {}, 'Plain base rate: '), JSON.stringify(cal.check.base_rate), ' (', cal.check.base_rate_basis || '', ')') : el('p', {}, 'No base rate could be computed from the past cases.'),
+  (cal.flags || []).length ? list(cal.flags.map(f => el('span', {class: 'flag'}, f))) : el('p', {}, 'No assumption conflicted with its past cases.'),
+  (cal.responses || []).length ? list(cal.responses.map(r => `${r.action || ''}: ${r.why || ''}`)) : null);
+const crit = Object.entries(R.critiques || {});
+if (crit.length) section('Structure critiques', ...crit.map(([name, c]) =>
+  el('div', {}, el('p', {}, el('b', {}, name + ': '), c.overall || ''), list((c.issues || []).map(i => `${i.kind}: ${i.problem} → ${i.fix}`)))),
+  (R.merge_decisions || []).length ? el('p', {}, el('b', {}, 'Accepted / rejected: ')) : null,
+  (R.merge_decisions || []).length ? list(R.merge_decisions.map(d => `${d.accepted ? 'accepted' : 'rejected'} ${d.issue}: ${d.why}`)) : null);
+const pc = (R.past_cases || {}).cases || [];
+section('Past cases (Wikipedia)', pc.length ? list(pc.map(c => `${c.name} (${c.year}): ${c.outcome} [${c.source}]`)) : el('p', {}, 'None found.'));
+section('Research brief', el('details', {}, el('summary', {}, 'Show'), el('pre', {}, R.research_brief || '')));
+if (R.cost_by_step) section('Cost by step', list(Object.entries(R.cost_by_step).map(([k, v]) => `${k}: $${v.toFixed(3)}`)));
+</script>
+</body>
+</html>

@@ -10,6 +10,12 @@ What this adds over Guesstimate:
 - mixtures, for "either this regime or that one" assumptions
 - sensitivity: how much of the output's spread each input explains, which tells the
   debate which assumptions are worth arguing about
+- data nodes (numbers taken from sources or past cases) kept apart from judgment nodes
+  (estimates), so only judgments are debated
+- pick(...) for reference classes: each sample draws one past case at random, so the
+  spread between cases reaches the forecast (Guesstimate's "random pick" trick)
+- routes: two branches that estimate the same thing (past cases vs mechanism), compared
+- sanity checks: counts or durations that go negative, probabilities outside 0 to 1
 
 The map format the models write is documented in MAP_FORMAT_GUIDE below.
 """
@@ -17,6 +23,7 @@ from __future__ import annotations
 
 import ast
 import math
+import zlib
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -34,19 +41,36 @@ MAP_FORMAT_GUIDE = """
 {
   "title": "short name for the map",
   "nodes": [
-    {"id": "base_rate", "label": "Share of similar bills that pass committee",
-     "kind": "input",
-     "dist": {"type": "probability", "p5": 0.25, "p95": 0.55},
+    {"id": "era_1990_landfalls", "label": "US Cat 5 landfalls, 1990-2025", "kind": "input",
+     "role": "data", "dist": {"type": "point", "value": 2}, "unit": "count",
+     "section": "Past cases", "group": "1990-2025",
+     "source": "where the number comes from: a source like [S2] or a named past case"},
+    {"id": "enso_mult", "label": "ENSO effect on 2027 Cat 5 count", "kind": "input",
+     "role": "judgment", "dist": {"type": "lognormal", "p5": 0.6, "p95": 1.4}, "unit": "multiplier",
+     "section": "Adjustments",
      "assumption": "what you are assuming, in one sentence",
      "evidence": "what supports it, citing sources like [S3]",
      "past_cases": ["names of reference cases from the list that inform this number"]},
-    {"id": "p_pass", "label": "P(passes by deadline)", "kind": "formula",
-     "formula": "base_rate * timing_ok",
-     "assumption": "why the formula combines its inputs this way"}
+    {"id": "p_yes", "label": "P(Yes)", "kind": "formula", "formula": "...", "unit": "probability",
+     "section": "Result", "assumption": "why the formula combines its inputs this way"}
   ],
   "correlations": [{"a": "node_id", "b": "node_id", "rho": 0.4, "why": "..."}],
-  "output": "p_pass"
+  "routes": ["p_base", "p_chain"],
+  "output": "p_yes"
 }
+
+Node fields:
+- "role" (inputs only): "data" for a number read from a source or a past case (a count,
+  a duration, a measured value); "judgment" for an estimate. Data nodes need "source"
+  and are not re-estimated by the other forecasters. A count you are unsure of can
+  still be data with a range. Judgment nodes need "assumption", "evidence" and "past_cases".
+- "section": the block of the map the node sits in, like "Past cases", "Route A: past
+  cases", "Route B: mechanism", "Adjustments", "Result". "group": a column inside a
+  section, such as one past case; nodes with the same group are drawn in one column.
+- "unit": probability, count, years, days, per year, multiplier, USD, people, ...
+  Counts, durations and prices can never be negative: use lognormal for them.
+- "routes" (optional): two node ids that estimate the same quantity in different ways,
+  usually from past cases and from the mechanism. The engine compares them.
 
 Input distributions ("dist"). Ranges are 90% intervals: p5 and p95.
 - {"type": "point", "value": 3}                     a known constant
@@ -58,7 +82,12 @@ Input distributions ("dist"). Ranges are 90% intervals: p5 and p95.
 - {"type": "mixture", "components": [{"weight": 0.7, "dist": {...}}, {"weight": 0.3, "dist": {...}}]}
 
 Formulas use node ids, numbers, + - * / ** and these functions:
-min, max, exp, log, sqrt, abs, clip(x, lo, hi), where(cond, a, b), floor, ceil, round.
+min, max, exp, log, sqrt, abs, clip(x, lo, hi), where(cond, a, b), floor, ceil, round,
+pick(a, b, c, ...) and mean(a, b, c, ...).
+- pick: each sample takes one of its arguments at random, with equal chance. Use it to
+  combine past cases: the new case will behave like one of them, and we don't know which.
+- mean: the average of the arguments. It hides the spread between cases, so use it only
+  to show the comparison, not to feed the forecast.
 Comparisons (>, <, >=, <=, ==) give 1 or 0, "and"/"or"/"not" work on those,
 and "a if cond else b" works too.
 
@@ -99,7 +128,14 @@ _ALLOWED_FUNCS = {
     "ceil": np.ceil,
     "round": np.round,
 }
-_RESERVED = set(_ALLOWED_FUNCS) | {"min", "max", "clip", "where", "and", "or", "not", "if", "else"}
+_RESERVED = set(_ALLOWED_FUNCS) | {"min", "max", "clip", "where", "pick", "mean", "and", "or", "not", "if", "else"}
+ROLES = {"data", "judgment"}
+# Units whose samples can never be negative.
+NONNEGATIVE_UNITS = {
+    "count", "counts", "number", "years", "year", "days", "day", "months", "month", "weeks",
+    "per year", "per month", "per day", "rate", "multiplier", "usd", "dollars", "people",
+    "price", "probability", "share",
+}
 
 
 class MapError(ValueError):
@@ -302,16 +338,16 @@ def formula_names(formula: str) -> set[str]:
     return names - calls
 
 
-def eval_formula(formula: str, env: dict[str, np.ndarray]) -> np.ndarray:
+def eval_formula(formula: str, env: dict[str, np.ndarray], rng: np.random.Generator | None = None) -> np.ndarray:
     tree = ast.parse(formula, mode="eval")
-    return np.asarray(_eval(tree.body, env), dtype=float)
+    return np.asarray(_eval(tree.body, env, rng if rng is not None else np.random.default_rng(0)), dtype=float)
 
 
 def _truth(x):
     return np.asarray(x, dtype=float) != 0
 
 
-def _eval(node: ast.AST, env: dict[str, np.ndarray]):
+def _eval(node: ast.AST, env: dict[str, np.ndarray], rng: np.random.Generator):
     if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
         return float(node.value)
     if isinstance(node, ast.Name):
@@ -319,7 +355,7 @@ def _eval(node: ast.AST, env: dict[str, np.ndarray]):
             raise MapError(f"formula uses unknown name {node.id!r}")
         return env[node.id]
     if isinstance(node, ast.BinOp):
-        a, b = _eval(node.left, env), _eval(node.right, env)
+        a, b = _eval(node.left, env, rng), _eval(node.right, env, rng)
         ops = {
             ast.Add: np.add, ast.Sub: np.subtract, ast.Mult: np.multiply,
             ast.Div: np.divide, ast.Pow: np.power, ast.Mod: np.mod,
@@ -329,7 +365,7 @@ def _eval(node: ast.AST, env: dict[str, np.ndarray]):
             raise MapError(f"operator {type(node.op).__name__} is not allowed")
         return op(a, b)
     if isinstance(node, ast.UnaryOp):
-        v = _eval(node.operand, env)
+        v = _eval(node.operand, env, rng)
         if isinstance(node.op, ast.USub):
             return -np.asarray(v, dtype=float)
         if isinstance(node.op, ast.UAdd):
@@ -338,10 +374,10 @@ def _eval(node: ast.AST, env: dict[str, np.ndarray]):
             return (~_truth(v)).astype(float)
         raise MapError("unary operator not allowed")
     if isinstance(node, ast.Compare):
-        left = _eval(node.left, env)
+        left = _eval(node.left, env, rng)
         result = None
         for op, comp in zip(node.ops, node.comparators):
-            right = _eval(comp, env)
+            right = _eval(comp, env, rng)
             fn = {
                 ast.Lt: np.less, ast.LtE: np.less_equal, ast.Gt: np.greater,
                 ast.GtE: np.greater_equal, ast.Eq: np.equal, ast.NotEq: np.not_equal,
@@ -353,19 +389,19 @@ def _eval(node: ast.AST, env: dict[str, np.ndarray]):
             left = right
         return np.asarray(result, dtype=float)
     if isinstance(node, ast.BoolOp):
-        values = [_truth(_eval(v, env)) for v in node.values]
+        values = [_truth(_eval(v, env, rng)) for v in node.values]
         fn = np.logical_and if isinstance(node.op, ast.And) else np.logical_or
         out = values[0]
         for v in values[1:]:
             out = fn(out, v)
         return np.asarray(out, dtype=float)
     if isinstance(node, ast.IfExp):
-        return np.where(_truth(_eval(node.test, env)), _eval(node.body, env), _eval(node.orelse, env))
+        return np.where(_truth(_eval(node.test, env, rng)), _eval(node.body, env, rng), _eval(node.orelse, env, rng))
     if isinstance(node, ast.Call):
         if not isinstance(node.func, ast.Name) or node.keywords:
             raise MapError("only simple function calls are allowed")
         name = node.func.id
-        args = [_eval(a, env) for a in node.args]
+        args = [_eval(a, env, rng) for a in node.args]
         if name in ("min", "max"):
             if len(args) < 2:
                 raise MapError(f"{name} needs at least 2 arguments")
@@ -382,6 +418,15 @@ def _eval(node: ast.AST, env: dict[str, np.ndarray]):
             if len(args) != 3:
                 raise MapError("where needs 3 arguments: where(cond, a, b)")
             return np.where(_truth(args[0]), args[1], args[2])
+        if name in ("pick", "mean"):
+            if len(args) < 2:
+                raise MapError(f"{name} needs at least 2 arguments")
+            size = max(np.size(a) for a in args)
+            stack = np.vstack([np.broadcast_to(np.asarray(a, dtype=float), (size,)) for a in args])
+            if name == "mean":
+                return stack.mean(axis=0)
+            choice = rng.integers(0, len(args), size=size)
+            return stack[choice, np.arange(size)]
         if name in _ALLOWED_FUNCS:
             if len(args) != 1:
                 raise MapError(f"{name} takes 1 argument")
@@ -439,6 +484,8 @@ def validate_map(m: Any, question_type: str, options: list[str] | None = None) -
         kind = n.get("kind")
         if kind == "input":
             validate_dist(n.get("dist"))
+            if n.get("role", "judgment") not in ROLES:
+                raise MapError(f"input {nid!r} role must be 'data' or 'judgment'")
         elif kind == "formula":
             if not isinstance(n.get("formula"), str) or not n["formula"].strip():
                 raise MapError(f"formula node {nid!r} needs a 'formula'")
@@ -483,6 +530,11 @@ def validate_map(m: Any, question_type: str, options: list[str] | None = None) -
         rho = _num(c, "rho")
         if not -1 <= rho <= 1:
             raise MapError("rho must be between -1 and 1")
+
+    routes = m.get("routes")
+    if routes is not None:
+        if not isinstance(routes, list) or len(routes) != 2 or any(r not in by_id for r in routes):
+            raise MapError("'routes' must list two node ids that estimate the same quantity")
 
     if question_type == "multiple_choice":
         outputs = m.get("outputs")
@@ -546,8 +598,9 @@ def simulate(
         if node["kind"] == "input":
             values = sample_dist(node["dist"], zs[nid], mix_rng)
         else:
+            node_rng = np.random.default_rng([seed, zlib.crc32(nid.encode())])
             with np.errstate(all="ignore"):
-                values = eval_formula(node["formula"], samples)
+                values = eval_formula(node["formula"], samples, node_rng)
             values = np.broadcast_to(values, (n,)).astype(float)
         bad = ~np.isfinite(values)
         if bad.mean() > 0.01:
@@ -646,3 +699,64 @@ def with_values(m: dict, values: dict[str, dict]) -> dict:
             node = {**node, "dist": values[node["id"]]}
         new["nodes"].append(node)
     return new
+
+
+def is_judgment(node: dict) -> bool:
+    return node.get("kind") == "input" and node.get("role", "judgment") != "data"
+
+
+def judgment_nodes(m: dict) -> list[dict]:
+    """Inputs the models estimate (and may debate). Data nodes come from sources."""
+    return [n for n in m["nodes"] if is_judgment(n)]
+
+
+def _is_probability_node(node: dict) -> bool:
+    label = str(node.get("label") or "")
+    return str(node.get("unit") or "").lower() in ("probability", "share") or label.startswith("P(")
+
+
+def route_values(m: dict, result: SimResult, question_type: str) -> dict[str, float] | None:
+    """Each route's headline number: mean for probabilities, median otherwise."""
+    routes = m.get("routes")
+    if not routes:
+        return None
+    if question_type in ("binary", "multiple_choice"):
+        return {r: float(np.mean(result.samples[r])) for r in routes}
+    return {r: float(np.median(result.samples[r])) for r in routes}
+
+
+def sanity_warnings(m: dict, result: SimResult, question_type: str, route_gap: float = 0.15) -> list[str]:
+    """Checks that need no model: impossible values and routes that disagree."""
+    warnings = []
+    for node in m["nodes"]:
+        s = result.samples[node["id"]]
+        name = f"{node.get('label') or node['id']} ({node['id']})"
+        unit = str(node.get("unit") or "").lower()
+        if unit in NONNEGATIVE_UNITS and float(np.mean(s < 0)) > 0.01:
+            warnings.append(
+                f"{name} is measured in {unit} but goes negative in {np.mean(s < 0):.0%} of samples. "
+                "Use a lognormal or clip it."
+            )
+        if _is_probability_node(node) and (float(s.min()) < -1e-9 or float(s.max()) > 1 + 1e-9):
+            warnings.append(f"{name} is a probability but takes values outside 0 to 1.")
+    routes = m.get("routes")
+    if routes:
+        a, b = routes
+        sa, sb = result.samples[a], result.samples[b]
+        if question_type in ("binary", "multiple_choice"):
+            gap = abs(float(sa.mean()) - float(sb.mean()))
+            if gap > route_gap:
+                warnings.append(
+                    f"The two routes disagree: {a} says {sa.mean() * 100:.0f}% and {b} says "
+                    f"{sb.mean() * 100:.0f}%. Find out which route is wrong before averaging them."
+                )
+        else:
+            a10, a90 = np.percentile(sa, [10, 90])
+            b10, b90 = np.percentile(sb, [10, 90])
+            ma, mb = float(np.median(sa)), float(np.median(sb))
+            if not (b10 <= ma <= b90 or a10 <= mb <= a90):
+                warnings.append(
+                    f"The two routes disagree: {a} has median {_fmt(ma)} and {b} has median {_fmt(mb)}, "
+                    "each outside the other's 80% range. Find out which route is wrong before averaging them."
+                )
+    return warnings

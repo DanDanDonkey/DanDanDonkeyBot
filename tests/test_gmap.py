@@ -163,5 +163,67 @@ class SimulationTests(unittest.TestCase):
         self.assertLessEqual(vals[-1], 300)
 
 
+class ReferenceClassTest(unittest.TestCase):
+    def _cases_map(self):
+        return {
+            "nodes": [
+                {"id": "a", "kind": "input", "role": "data", "dist": {"type": "point", "value": 6.5}},
+                {"id": "b", "kind": "input", "role": "data", "dist": {"type": "point", "value": 21}},
+                {"id": "c", "kind": "input", "role": "data", "dist": {"type": "point", "value": 34}},
+                {"id": "picked", "kind": "formula", "formula": "pick(a, b, c)"},
+                {"id": "avg", "kind": "formula", "formula": "mean(a, b, c)"},
+            ],
+            "output": "picked",
+        }
+
+    def test_pick_keeps_the_spread_that_mean_hides(self):
+        sim = gmap.simulate(self._cases_map(), "numeric")
+        picked, avg = sim.samples["picked"], sim.samples["avg"]
+        self.assertEqual(set(np.unique(picked)), {6.5, 21.0, 34.0})
+        for v in (6.5, 21.0, 34.0):  # each case drawn about a third of the time
+            self.assertAlmostEqual(float(np.mean(picked == v)), 1 / 3, delta=0.02)
+        self.assertTrue(np.allclose(avg, (6.5 + 21 + 34) / 3))
+
+    def test_pick_is_reproducible(self):
+        a = gmap.simulate(self._cases_map(), "numeric").samples["picked"]
+        b = gmap.simulate(self._cases_map(), "numeric").samples["picked"]
+        self.assertTrue(np.array_equal(a, b))
+
+    def test_bad_role_and_routes_are_rejected(self):
+        m = self._cases_map()
+        m["nodes"][0]["role"] = "guess"
+        with self.assertRaises(gmap.MapError):
+            gmap.validate_map(m, "numeric")
+        m = self._cases_map()
+        m["routes"] = ["picked", "nope"]
+        with self.assertRaises(gmap.MapError):
+            gmap.validate_map(m, "numeric")
+
+    def test_sanity_warnings(self):
+        m = {
+            "nodes": [
+                {"id": "civs", "label": "Civilisations", "kind": "input", "unit": "count",
+                 "dist": {"type": "normal", "p5": -50, "p95": 400}},
+                {"id": "p_a", "label": "P(A)", "kind": "input", "dist": {"type": "probability", "p5": 0.1, "p95": 0.2}},
+                {"id": "p_b", "label": "P(B)", "kind": "input", "dist": {"type": "probability", "p5": 0.6, "p95": 0.7}},
+                {"id": "p_yes", "label": "P(yes)", "kind": "formula", "formula": "(p_a + p_b) / 2"},
+            ],
+            "routes": ["p_a", "p_b"],
+            "output": "p_yes",
+        }
+        sim = gmap.simulate(m, "binary")
+        warnings = " ".join(gmap.sanity_warnings(m, sim, "binary"))
+        self.assertIn("goes negative", warnings)
+        self.assertIn("routes disagree", warnings)
+        self.assertEqual(gmap.judgment_nodes(m)[0]["id"], "civs")
+
+    def test_worked_example_is_a_valid_map(self):
+        import examples
+        sim = gmap.simulate(examples.EXAMPLE_MAP, "binary")
+        self.assertEqual(gmap.sanity_warnings(examples.EXAMPLE_MAP, sim, "binary"), [])
+        self.assertTrue(0.02 < gmap.binary_probability(sim) < 0.1)
+        self.assertLessEqual(len(gmap.judgment_nodes(examples.EXAMPLE_MAP)), 12)
+
+
 if __name__ == "__main__":
     unittest.main()

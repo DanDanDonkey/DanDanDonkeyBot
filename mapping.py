@@ -4,14 +4,19 @@ For one question:
  1. MAP_MODEL drafts a map from the research brief and the past cases.
  2. The two critics review its structure (missing paths, double counting, conditionals
     written as plain probabilities, assumptions that should move together).
- 3. MAP_MODEL merges the critiques it accepts into one shared map.
- 4. All three debate models fill in their own values for every assumption.
+ 3. MAP_MODEL merges the critiques it accepts into one shared map. In the same call it
+    drills down: it breaks the one or two most influential judgments into parts, where
+    the parts have their own data or are easier to estimate. It replies with the
+    changed nodes only, which keeps the output (the expensive part) short.
+ 4. All three debate models fill in their own values for every judgment node. Data
+    nodes (numbers from sources and past cases) keep the value the map gives them.
  5. Values are combined node by node (median of each model's 90% range).
  6. Sensitivity analysis finds the assumptions that move the answer most. Where the
     models' values for those assumptions would move the forecast noticeably, it goes
     to a debate round; otherwise the debate is skipped.
  7. The helper checks each assumption against its past cases and compares the map's
-    answer with the plain base rate. Any flag goes back to MAP_MODEL for one revision.
+    answer with the plain base rate. The engine adds its own checks (negative counts,
+    routes that disagree). Any flag goes back to MAP_MODEL for one revision.
  8. The final map is simulated and the forecast read off it.
 """
 from __future__ import annotations
@@ -34,6 +39,7 @@ from forecasting_tools import (
 
 import gmap
 import run_health
+from examples import example_block
 from cases import find_past_cases, format_cases
 from postmortem import recent_lessons
 from llm_calls import (
@@ -48,6 +54,9 @@ from llm_calls import (
 logger = logging.getLogger(__name__)
 
 MAX_REPAIRS = 2
+MAP_TOKENS = 12000                # a 40-node map with notes runs to about 8k tokens
+DRILL_NODES = 2                   # judgments to consider breaking down
+DRILL_MIN_SENSITIVITY = 0.15      # only ones that explain this much of the spread
 TOP_NODES = 3
 MIN_SENSITIVITY = 0.03
 DEBATE_SPREAD_BINARY = 0.05       # 5 percentage points
@@ -166,17 +175,23 @@ def forecast_summary(sim: gmap.SimResult, spec: QuestionSpec) -> str:
 
 
 def describe_map(m: dict, sim: gmap.SimResult, spec: QuestionSpec) -> str:
-    lines = [f"Current forecast from this map: {forecast_summary(sim, spec)}", "", "| id | label | kind | value | simulated 90% range | influence |", "|---|---|---|---|---|---|"]
+    lines = [f"Current forecast from this map: {forecast_summary(sim, spec)}"]
+    routes = gmap.route_values(m, sim, spec.qtype)
+    if routes:
+        lines.append("Routes: " + "; ".join(f"{k} = {gmap._fmt(v)}" for k, v in routes.items()))
+    lines += ["", "| id | label | section | kind | value | simulated 90% range | influence |", "|---|---|---|---|---|---|---|"]
     for node in m["nodes"]:
         st = sim.node_stats(node["id"])
         value = gmap.describe_dist(node["dist"]) if node["kind"] == "input" else f"= {node['formula']}"
+        kind = node.get("role", "judgment") if node["kind"] == "input" else "formula"
         infl = f"{sim.sensitivity.get(node['id'], 0):.2f}" if node["kind"] == "input" else ""
+        unit = f" {node['unit']}" if node.get("unit") else ""
         lines.append(
-            f"| {node['id']} | {_cell(node.get('label', ''))} | {node['kind']} | {_cell(value)} | "
-            f"{gmap._fmt(st['p5'])} to {gmap._fmt(st['p95'])} | {infl} |"
+            f"| {node['id']} | {_cell(node.get('label', ''))} | {_cell(node.get('section', ''))} | {kind} | "
+            f"{_cell(value)} | {gmap._fmt(st['p5'])} to {gmap._fmt(st['p95'])}{_cell(unit)} | {infl} |"
         )
-    lines.append("\n(Influence: share of the forecast's variation explained by that assumption, 0 to 1.)")
-    lines.append("\nFull map JSON:\n```json\n" + json.dumps(m, indent=1) + "\n```")
+    lines.append("\n(Influence: share of the forecast's variation explained by that input, 0 to 1.)")
+    lines.append("\nFull map JSON:\n```json\n" + json.dumps(m, separators=(",", ":")) + "\n```")
     return "\n".join(lines)
 
 
@@ -185,21 +200,37 @@ def describe_map(m: dict, sim: gmap.SimResult, spec: QuestionSpec) -> str:
 ###############################################################################
 
 _DRAFT_TASK = """
-Build a probability map for this question.
+Build a probability map for this question, in the style of the worked example below.
 
 How to build it:
-- Start from how the question actually gets decided: which events or quantities must
-  happen or reach what level for each outcome? Put those in the map, linked by formulas.
-- Use 4 to 12 input nodes. Fewer, well-supported assumptions beat many weak ones.
-- Every input needs an "assumption", "evidence" citing research sources like [S2], and
-  "past_cases" naming the cases above that inform it (empty list if none fit).
-- Anchor each input on its past cases first, then adjust for the specifics in the brief.
-- Steps in a chain are rarely independent. When one step makes the next more likely,
-  write the next as a conditional ("P(B | A)") or add a correlation. Long chains of
-  independent-looking probabilities drift too low.
-- Keep the output rule above exactly.
+1. Past cases go inside the map. Enter the numbers from past cases as data nodes
+   (role "data"), one group per case or era, in a "Past cases" section, and combine
+   them with pick(...) so the spread between cases reaches the forecast. If no past
+   cases fit the whole question, attach them lower down, to the step in the chain that
+   does have a track record (how often similar votes pass, how long similar talks took).
+2. Where you can, estimate the answer by two routes in the same map: one from the past
+   cases, one from the mechanism (the chain of events or quantities that decides the
+   question under the resolution criteria). Name both in "routes", add a gap node, and
+   combine them in a result node.
+3. Put detail where the forecast is uncertain. Split a judgment into parts when the parts
+   have their own data or are easier to estimate than the whole. Do not add nodes that
+   would not change the answer.
+4. Use 3 to 12 judgment inputs, and as many data nodes as the sources support, up to
+   about 40 nodes in all.
+5. Every judgment input needs "assumption", "evidence" citing sources like [S2], and
+   "past_cases" (empty list if none fit). Every data node needs "source".
+6. Ranges must be honest. A rate from two or three events is very uncertain. Counts,
+   durations and prices can never be negative: use lognormal for them.
+7. Steps in a chain are rarely independent. When one step makes the next more likely,
+   write the next as a conditional ("P(B | A)") or add a correlation. Long chains of
+   independent-looking probabilities drift too low.
+8. Give every node a "section" and a "unit"; use "group" for the columns of the
+   past-cases section.
+9. Keep the output rule above exactly.
 
-Reply with the map as one JSON object in a ```json block.
+{example}
+
+Reply with the map for THIS question as one JSON object in a ```json block.
 """
 
 _REPAIR_TASK = """
@@ -246,21 +277,82 @@ You drafted this map:
 Two reviewers critiqued its structure:
 
 {critiques}
-
-Decide which critiques to accept. Apply the ones you accept and reply with JSON only:
+{drill}
+Decide which critiques to accept and apply them. Reply with the CHANGES only, as JSON:
 ```json
-{{"map": {{ ...the full revised map... }},
-  "decisions": [{{"issue": "short name", "accepted": true, "why": "..."}}]}}
+{{"changes": {{"nodes": [ ...every node you add or change, each written in full... ],
+               "remove": ["ids of nodes to delete"],
+               "correlations": null, "routes": null, "output": null}},
+  "decisions": [{{"issue": "short name", "accepted": true, "why": "..."}}],
+  "expanded": [{{"node": "id", "expanded": true, "why": "..."}}]}}
 ```
+Nodes you do not list stay as they are. Leave "correlations", "routes" and "output"
+(or "outputs") null to keep them, or give the full new value to replace them.
+"""
+
+_DRILL_BLOCK = """
+## Drill-down
+The forecast depends most on these judgment inputs:
+{targets}
+
+For each one, decide whether breaking it into parts would ground it better: parts that
+have their own data or past cases, or that are easier to estimate than the whole. If so,
+keep the same node id, turn it into a formula node, and add the inputs (data and
+judgment) and formulas it needs, in the same section. If it is already as grounded as
+it can be, leave it as it is. Record each decision in "expanded".
 """
 
 
+def apply_changes(m: dict, changes: dict) -> dict:
+    """A copy of the map with a merge reply's changes applied (nodes added, replaced, removed)."""
+    new = json.loads(json.dumps(m))
+    remove = {str(x) for x in changes.get("remove") or []}
+    nodes = [n for n in new["nodes"] if n.get("id") not in remove]
+    index = {n["id"]: i for i, n in enumerate(nodes)}
+    for node in changes.get("nodes") or []:
+        if not isinstance(node, dict) or "id" not in node:
+            continue
+        if node["id"] in index:
+            nodes[index[node["id"]]] = node
+        else:
+            index[node["id"]] = len(nodes)
+            nodes.append(node)
+    new["nodes"] = nodes
+    for key in ("correlations", "routes", "output", "outputs"):
+        if changes.get(key) is not None:
+            new[key] = changes[key]
+    ids = {n["id"] for n in nodes}
+    new["correlations"] = [c for c in new.get("correlations") or [] if c.get("a") in ids and c.get("b") in ids]
+    if new.get("routes") and not set(new["routes"]) <= ids:
+        new.pop("routes")
+    return new
+
+
+def _map_from_reply(base: dict):
+    """Read a merge reply: a changes block applied to the base map, or a full map."""
+    def extract(data: dict | None) -> dict | None:
+        data = data or {}
+        if isinstance(data.get("map"), dict):
+            return data["map"]
+        if isinstance(data.get("changes"), dict):
+            return apply_changes(base, data["changes"])
+        return None
+    return extract
+
+
 async def _valid_map_from(
-    model: str, task: str, shared: str, spec: QuestionSpec, step: str, key: str | None = None
+    model: str, task: str, shared: str, spec: QuestionSpec, step: str, extract=None
 ) -> tuple[dict | None, gmap.SimResult | None, dict | None]:
-    """Ask for a map, then validate by simulating; send errors back for repair."""
-    data, _ = await chat_json(model, task, shared=shared, step=step, max_tokens=6000)
-    candidate = (data or {}).get(key) if key else data
+    """Ask for a map, then validate by simulating; send errors back for repair.
+
+    extract turns the reply into a map; by default the reply is the map itself.
+    Repairs always ask for the full map.
+    """
+    data, _ = await chat_json(model, task, shared=shared, step=step, max_tokens=MAP_TOKENS)
+    try:
+        candidate = extract(data) if extract else data
+    except (TypeError, KeyError, AttributeError):
+        candidate = None
     for attempt in range(MAX_REPAIRS + 1):
         if not isinstance(candidate, dict):
             error = "No map JSON object was found in the reply."
@@ -274,7 +366,7 @@ async def _valid_map_from(
             break
         logger.info(f"{step}: map invalid ({error}); asking for a repair")
         repair = _REPAIR_TASK.format(error=error, map_json=json.dumps(candidate, indent=1) if candidate else "(none)")
-        candidate, _ = await chat_json(model, repair, shared=shared, step=f"{step} repair", max_tokens=6000)
+        candidate, _ = await chat_json(model, repair, shared=shared, step=f"{step} repair", max_tokens=MAP_TOKENS)
     logger.warning(f"{step}: no valid map after {MAX_REPAIRS} repairs")
     return None, None, data
 
@@ -288,11 +380,12 @@ Here is the shared map for this question:
 
 {map_description}
 
-Give YOUR OWN value for every input node, based on the research brief and the past
-cases. Keep each node's distribution type unless it is clearly wrong. Explain each value
-in one or two sentences, citing sources [S#] and past cases.
+Give YOUR OWN value for every judgment node, based on the research brief and the past
+cases. Data nodes come from sources and are not yours to change. Keep each node's
+distribution type unless it is clearly wrong. Explain each value in one or two
+sentences, citing sources [S#] and past cases.
 
-Input nodes: {input_ids}
+Judgment nodes: {input_ids}
 
 Reply with JSON only:
 ```json
@@ -320,7 +413,7 @@ def _parse_values(data: dict | None, input_ids: set[str]) -> dict[str, dict]:
 
 async def collect_values(shared: str, m: dict, sim: gmap.SimResult, spec: QuestionSpec, step: str) -> dict[str, dict[str, dict]]:
     """model name -> node id -> {"dist", "why"}"""
-    input_ids = [n["id"] for n in gmap.input_nodes(m)]
+    input_ids = [n["id"] for n in gmap.judgment_nodes(m)]
     task = _VALUES_TASK.format(map_description=describe_map(m, sim, spec), input_ids=", ".join(input_ids))
     names = list(DEBATE_MODELS)
     replies = await asyncio.gather(
@@ -350,7 +443,7 @@ def combine_node(base_dist: dict, model_dists: list[dict]) -> dict:
 
 def combine(m: dict, values: dict[str, dict[str, dict]]) -> dict:
     combined = {}
-    for node in gmap.input_nodes(m):
+    for node in gmap.judgment_nodes(m):
         dists = [v[node["id"]]["dist"] for v in values.values() if node["id"] in v]
         combined[node["id"]] = combine_node(node["dist"], dists)
     return gmap.with_values(m, combined)
@@ -378,7 +471,8 @@ def find_contested(
     everything else at the combined values, and the same random draws) and see how far
     the forecast moves.
     """
-    ranked = sorted(sim.sensitivity.items(), key=lambda kv: kv[1], reverse=True)
+    judged = {n["id"] for n in gmap.judgment_nodes(m)}
+    ranked = sorted(((k, v) for k, v in sim.sensitivity.items() if k in judged), key=lambda kv: kv[1], reverse=True)
     top = [nid for nid, r2 in ranked if r2 >= MIN_SENSITIVITY][:TOP_NODES]
     if spec.qtype in ("numeric", "date"):
         q25, q75 = np.percentile(sim.output_values, [25, 75])
@@ -597,7 +691,7 @@ async def calibrate(shared: str, m: dict, sim: gmap.SimResult, spec: QuestionSpe
         step="calibration: check",
         max_tokens=2500,
     )
-    flags = calibration_flags(check, sim, spec)
+    flags = gmap.sanity_warnings(m, sim, spec.qtype) + calibration_flags(check, sim, spec)
     log = {"check": check, "flags": flags, "responses": [], "revised": False}
     if not flags:
         return m, sim, log
@@ -607,7 +701,7 @@ async def calibrate(shared: str, m: dict, sim: gmap.SimResult, spec: QuestionSpe
         _REVISE_TASK.format(flags="\n".join(f"- {f}" for f in flags), map_description=describe_map(m, sim, spec)),
         shared=shared,
         step="calibration: revise",
-        max_tokens=6000,
+        max_tokens=MAP_TOKENS,
     )
     data = data or {}
     log["responses"] = data.get("responses") or []
@@ -637,6 +731,29 @@ async def calibrate(shared: str, m: dict, sim: gmap.SimResult, spec: QuestionSpe
     except gmap.MapError as e:
         logger.warning(f"Calibration revision broke the map ({e}); keeping the debated map")
         return m, sim, log
+
+
+###############################################################################
+# DRILL-DOWN TARGETS (used by the merge step)
+###############################################################################
+
+
+def drill_targets(m: dict, sim: gmap.SimResult) -> list[str]:
+    judged = {n["id"] for n in gmap.judgment_nodes(m)}
+    ranked = sorted(((k, v) for k, v in sim.sensitivity.items() if k in judged), key=lambda kv: kv[1], reverse=True)
+    return [nid for nid, r2 in ranked if r2 >= DRILL_MIN_SENSITIVITY][:DRILL_NODES]
+
+
+def drill_block(m: dict, sim: gmap.SimResult, targets: list[str]) -> str:
+    if not targets:
+        return ""
+    by_id = {n["id"]: n for n in m["nodes"]}
+    lines = "\n".join(
+        f"- {t}: {by_id[t].get('label', '')} (explains {sim.sensitivity[t]:.0%} of the spread; "
+        f"now {gmap.describe_dist(by_id[t]['dist'])})"
+        for t in targets
+    )
+    return _DRILL_BLOCK.format(targets=lines)
 
 
 ###############################################################################
@@ -672,7 +789,9 @@ async def build_map_forecast(question: MetaculusQuestion, brief: str) -> MapFore
     }
 
     # 1. draft
-    draft, draft_sim, _ = await _valid_map_from(MAP_MODEL, _DRAFT_TASK, shared, spec, "map: draft")
+    draft, draft_sim, _ = await _valid_map_from(
+        MAP_MODEL, _DRAFT_TASK.format(example=example_block()), shared, spec, "map: draft"
+    )
     if draft is None:
         raise RuntimeError("could not build a valid map")
     record["draft_forecast"] = forecast_summary(draft_sim, spec)
@@ -687,15 +806,24 @@ async def build_map_forecast(question: MetaculusQuestion, brief: str) -> MapFore
     critiques = {n: (data or {}) for n, (data, _) in zip(critic_names, critic_replies)}
     record["critiques"] = critiques
 
-    # 3. merge
+    # 3. merge the accepted critiques and drill down into the most influential judgments
     critique_text = "\n\n".join(f"### {n}\n```json\n{json.dumps(c, indent=1)}\n```" for n, c in critiques.items())
+    targets = drill_targets(draft, draft_sim)
     merged, merged_sim, merge_data = await _valid_map_from(
-        MAP_MODEL, _MERGE_TASK.format(map_description=description, critiques=critique_text),
-        shared, spec, "map: merge", key="map",
+        MAP_MODEL,
+        _MERGE_TASK.format(map_description=description, critiques=critique_text,
+                           drill=drill_block(draft, draft_sim, targets)),
+        shared, spec, "map: merge", extract=_map_from_reply(draft),
     )
     if merged is None:
         merged, merged_sim = draft, draft_sim
     record["merge_decisions"] = (merge_data or {}).get("decisions") or []
+    record["drilldown"] = {
+        "targets": targets,
+        "expanded": (merge_data or {}).get("expanded") or [],
+        "forecast_before": record["draft_forecast"],
+        "forecast_after": forecast_summary(merged_sim, spec),
+    }
 
     # 4-5. values from every debate model, combined node by node
     values = await collect_values(shared, merged, merged_sim, spec, "values")
@@ -726,6 +854,7 @@ async def build_map_forecast(question: MetaculusQuestion, brief: str) -> MapFore
     record["final_map"] = final_map
     record["final_forecast"] = forecast_summary(final_sim, spec)
     record["sensitivity"] = final_sim.sensitivity
+    record["routes"] = gmap.route_values(final_map, final_sim, spec.qtype)
     record["node_stats"] = {nid: final_sim.node_stats(nid) for nid in final_sim.order}
     record["histograms"] = {nid: histogram(final_sim.samples[nid]) for nid in final_sim.order}
     if spec.qtype == "multiple_choice":
@@ -751,24 +880,45 @@ def histogram(samples: np.ndarray, bins: int = 30) -> dict:
 ###############################################################################
 
 
+def _route_text(v: float, spec: QuestionSpec) -> str:
+    if spec.qtype in ("binary", "multiple_choice"):
+        return f"{v * 100:.1f}%"
+    return f"median {gmap._fmt(v)}"
+
+
 def reasoning_markdown(fc: MapForecast) -> str:
     rec, m, sim = fc.record, fc.map, fc.sim
     by_id = {n["id"]: n for n in m["nodes"]}
     lines = [
         f"## Forecast: {rec['final_forecast']}",
-        f"Built from a probability map with {len(gmap.input_nodes(m))} assumptions, simulated {gmap.N_SAMPLES:,} times.",
+        f"Built from a probability map with {len(m['nodes'])} nodes ({len(gmap.judgment_nodes(m))} judgments, "
+        f"{len(gmap.input_nodes(m)) - len(gmap.judgment_nodes(m))} data points), simulated {gmap.N_SAMPLES:,} times.",
+    ]
+    if rec.get("routes"):
+        lines.append("Routes: " + "; ".join(
+            f"{by_id[k].get('label', k)}: {_route_text(v, fc.spec)}" for k, v in rec["routes"].items()
+        ))
+    lines += [
         "",
-        "### Assumptions, most influential first",
-        "| Assumption | Value (90% range) | Influence | Basis |",
+        "### Judgments, most influential first",
+        "| Judgment | Value (90% range) | Influence | Basis |",
         "|---|---|---|---|",
     ]
+    judged = {n["id"] for n in gmap.judgment_nodes(m)}
     for nid, r2 in sorted(sim.sensitivity.items(), key=lambda kv: kv[1], reverse=True):
+        if nid not in judged:
+            continue
         node = by_id[nid]
         basis = (node.get("evidence") or "")[:160]
         cases = ", ".join(node.get("past_cases") or [])
         if cases:
             basis += f" Past cases: {cases[:120]}"
         lines.append(f"| {_cell(node.get('label', nid))} | {_cell(gmap.describe_dist(node['dist']))} | {r2:.2f} | {_cell(basis.strip())} |")
+    data_nodes = [n for n in gmap.input_nodes(m) if not gmap.is_judgment(n)]
+    if data_nodes:
+        lines += ["", "### Data used"]
+        for n in data_nodes[:25]:
+            lines.append(f"- {n.get('label', n['id'])}: {gmap.describe_dist(n['dist'])} ({(n.get('source') or '')[:140]})")
     formulas = [n for n in m["nodes"] if n["kind"] == "formula"]
     if formulas:
         lines += ["", "### How they combine"]

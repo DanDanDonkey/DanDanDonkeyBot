@@ -81,12 +81,30 @@ def _dist_like(base: dict, lo: float, hi: float) -> dict:
     return gmap.dist_from_quantiles(base["type"], lo, hi, (lo + hi) / 2)
 
 
+def _drilled_binary() -> dict:
+    """The binary map with its second judgment broken into a data node and a judgment."""
+    m = json.loads(json.dumps(MAPS["binary"]))
+    m["nodes"] = [n for n in m["nodes"] if n["id"] != "p_floor_given_support"] + [
+        {"id": "floor_rate", "label": "Share of similar bills given a floor vote", "kind": "input",
+         "role": "data", "dist": {"type": "point", "value": 0.8}, "unit": "probability",
+         "section": "Past cases", "source": "Bill 2019"},
+        {"id": "floor_adj", "label": "This bill vs similar bills", "kind": "input", "role": "judgment",
+         "dist": {"type": "probability", "p5": 0.8, "p95": 0.99}, "unit": "probability",
+         "assumption": "c", "evidence": "[S1]", "past_cases": []},
+        {"id": "p_floor_given_support", "label": "P(floor vote | support)", "kind": "formula",
+         "formula": "floor_rate * floor_adj", "unit": "probability"},
+    ]
+    return m
+
+
 class FakeModels:
     def __init__(self):
         self.calls: list[str] = []
+        self.tasks: dict[str, str] = {}
 
     def reply(self, model: str, task: str, shared: str, step: str) -> str:
         self.calls.append(step)
+        self.tasks[step] = task
         qtype = _qtype(shared)
         base = MAPS[qtype]
         first = gmap.input_nodes(base)[0]
@@ -108,7 +126,14 @@ class FakeModels:
         if step.startswith("map: critique"):
             return json.dumps({"issues": [{"kind": "conditional", "nodes": [first["id"]], "problem": "p", "fix": "f"}], "overall": "ok"})
         if step == "map: merge":
-            return json.dumps({"map": base, "decisions": [{"issue": "conditional", "accepted": False, "why": "already conditional"}]})
+            decisions = [{"issue": "conditional", "accepted": False, "why": "already conditional"}]
+            if qtype == "binary":  # changes only: one judgment broken into data + judgment
+                drilled = [n for n in _drilled_binary()["nodes"] if n["id"] in ("floor_rate", "floor_adj", "p_floor_given_support")]
+                return json.dumps({"changes": {"nodes": drilled, "remove": [], "correlations": None, "routes": None, "output": None},
+                                   "decisions": decisions, "expanded": [
+                    {"node": "p_floor_given_support", "expanded": True, "why": "has a base rate"},
+                    {"node": "support", "expanded": False, "why": "already grounded"}]})
+            return json.dumps({"map": base, "decisions": decisions, "expanded": []})
         if step.startswith("values: "):
             lo, hi = SPREAD[qtype][name]
             values = {n["id"]: {"dist": n["dist"], "why": "same as map"} for n in gmap.input_nodes(base)}
@@ -207,16 +232,20 @@ class PipelineTest(unittest.TestCase):
             self.assertGreater(row["flags"], 0, row)         # the base-rate check flagged
             self.assertTrue(os.path.exists(row["map"]), row)
             html = open(row["map"]).read()
-            self.assertIn("Assumptions", html)
+            self.assertIn('id="board"', html)
             self.assertNotIn("</script><", html.split('id="data"')[1].split("</script>")[0])
 
-        for step in ("map: draft repair", "debate: GPT-6.2 Sol", "calibration: revise"):
+        for step in ("map: draft repair", "map: merge", "debate: GPT-6.2 Sol", "calibration: revise"):
             self.assertIn(step, self.fake.calls)
+        # The draft prompt carries the worked example.
+        self.assertIn("Worked example", self.fake.tasks["map: draft"])
+        self.assertIn("## Drill-down", self.fake.tasks["map: merge"])
 
         binary = reports[0]
         self.assertGreater(binary.prediction, 0.01)
         self.assertLess(binary.prediction, 0.99)
-        self.assertIn("Assumptions, most influential first", binary.explanation)
+        self.assertIn("Judgments, most influential first", binary.explanation)
+        self.assertIn("Data used", binary.explanation)
         mc = reports[2].prediction
         self.assertAlmostEqual(sum(o.probability for o in mc.predicted_options), 1.0, places=3)
 
@@ -233,6 +262,22 @@ class PipelineTest(unittest.TestCase):
         self.assertIn("support", contested)
         after = fc.record["values_after_debate"]
         self.assertTrue(all(v["support"]["why"] == "converged" for v in after.values()))
+
+    def test_drill_down_adds_data_and_only_judgments_get_values(self):
+        q = self._questions()[0]
+        llm_calls.start_question_budget("t")
+        fc = asyncio.run(mapping.build_map_forecast(q, "brief"))
+        drill = fc.record["drilldown"]
+        self.assertIn("p_floor_given_support", drill["targets"])
+        self.assertIn("forecast_after", drill)
+        ids = {n["id"] for n in fc.map["nodes"]}
+        self.assertTrue({"floor_rate", "floor_adj"} <= ids)
+        # The values prompt lists judgment nodes only; the data node keeps its source value.
+        judgment_line = [line for line in self.fake.tasks["values: GPT-6.2 Sol"].splitlines() if line.startswith("Judgment nodes:")][0]
+        self.assertIn("floor_adj", judgment_line)
+        self.assertNotIn("floor_rate", judgment_line)
+        floor = next(n for n in fc.map["nodes"] if n["id"] == "floor_rate")
+        self.assertEqual(floor["dist"], {"type": "point", "value": 0.8})
 
     def test_budget_cap_stops_a_question(self):
         q = self._questions()[0]

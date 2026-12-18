@@ -3,19 +3,23 @@
 LLM forecasting bot for the [Metaculus AI Forecasting Tournament](https://www.metaculus.com/aib/).
 
 For every question the bot builds a **probability map**, in the style of
-[Guesstimate](https://www.getguesstimate.com/): a small graph of assumptions, each with a range, a
-source and the past cases behind it, combined by formulas and simulated 20,000 times. Three models
-from three labs argue about the assumptions that matter most, and the map is checked against past
-cases from Wikipedia before it is posted. Research comes from **AskNews** and **Perplexity**.
+[Guesstimate](https://www.getguesstimate.com/): a grid of data and judgments, each with a range
+and a source, combined by formulas and simulated 20,000 times. Past cases sit inside the map as
+data, one column per case, and are combined with a random pick so the spread between them reaches
+the forecast. Where it can, the map estimates the answer by two routes (past cases and mechanism)
+and shows the gap. Three models from three labs argue about the judgments that matter most, and
+the map is checked against past cases from Wikipedia before it is posted. Research comes from
+**AskNews** and **Perplexity**.
 
 ```
 main.py          CLI (tournament / metaculus_cup / test_questions / postmortem)
 bot.py           ForecastBot adapter: research, then a map for every question type
 research.py      AskNews + Perplexity, summarised into a brief with numbered sources
 cases.py         Past cases and base rates from Wikipedia
-mapping.py       The pipeline: draft, critique, merge, values, debate, calibration
-gmap.py          The map engine: distributions, formulas, correlations, simulation, sensitivity
-viewer.py        One HTML page per forecast showing the map
+mapping.py       The pipeline: draft, critique, merge and drill-down, values, debate, calibration
+gmap.py          The map engine: distributions, formulas, pick(), correlations, simulation, checks
+examples.py      The worked example map shown to the drafting model
+viewer.py        One HTML page per forecast showing the map (template: viewer_template.html)
 postmortem.py    Track record, resolution refresh, model-written postmortems and lessons
 llm_calls.py     Models, OpenRouter calls, cost tracking and the spending cap
 run_health.py    Flags forecasts made without research or with fewer than 2 models
@@ -29,15 +33,15 @@ flowchart TD
     Q["Open question"] --> R["Research<br/>AskNews + Perplexity, in parallel"]
     R --> B["Brief with numbered sources<br/>helper model"]
     B --> C["Past cases from Wikipedia<br/>helper model picks reference classes"]
-    C --> D["Draft map<br/>Claude Sonnet 5.5"]
+    C --> D["Draft map, following a worked example<br/>past cases as data, two routes<br/>Claude Sonnet 5.5"]
     D --> K["Structure critiques<br/>GPT-6.2 Sol, Gemini 4 Hydrogen"]
-    K --> M["Merge accepted critiques<br/>into one shared map"]
-    M --> V["Each of the 3 models<br/>fills in every assumption"]
+    K --> M["Merge accepted critiques, and<br/>break the most influential<br/>judgments into parts"]
+    M --> V["Each of the 3 models<br/>values every judgment<br/>data nodes keep their source"]
     V --> X["Combine: median of the<br/>models' 90% ranges, per assumption"]
     X --> S{"Disagreement that<br/>moves the forecast?"}
     S -- yes --> DB["Debate those assumptions<br/>each model reads the others and revises"]
     S -- no --> CAL
-    DB --> CAL["Calibration<br/>assumptions vs their past cases,<br/>map answer vs plain base rate"]
+    DB --> CAL["Calibration<br/>judgments vs their past cases,<br/>map vs plain base rate,<br/>engine checks: negative counts,<br/>routes that disagree"]
     CAL --> F{"Any flags?"}
     F -- yes --> RV["Revise or justify<br/>Claude Sonnet 5.5"]
     F -- no --> SIM
@@ -45,6 +49,22 @@ flowchart TD
     SIM --> P["Post forecast + map summary"]
     SIM --> H["Save map page<br/>reports/maps/"]
 ```
+
+### What a map looks like
+
+The drafting model sees one worked example (`examples.py`): "Will a hurricane make landfall in the
+US at Category 5 in 2027?" It has 23 nodes, 5 of them judgments:
+
+- **Past cases**: three eras of US Category 5 landfalls (1924, 1950 and 1990 to 2025), one column
+  each: landfalls, seasons, rate. `pick()` draws one era per sample; a `mean()` node beside it
+  shows how much narrower an average would look.
+- **Route A (past cases)**: the picked rate, widened for small samples, gives 4.5%.
+- **Route B (mechanism)**: Atlantic Category 5s per season times the share that reach the US at
+  Category 5, adjusted for the warming trend and the unknown ENSO state, gives 5.5%.
+- **Result**: the gap between routes (1 point, so they agree) and a weighted answer of 5.0%.
+
+The layout copies the public Guesstimate models, the Syrian refugee returns model in particular:
+sections run down the left, past cases are columns, and the two routes sit side by side.
 
 The same map works for every question type. The output node is a probability for yes/no
 questions, a quantity for numeric questions, days after today for date questions, and one node
@@ -73,16 +93,19 @@ Names, not line numbers, so this table stays right as the code moves.
 | Research | `research.py` | `fetch_asknews`, `fetch_perplexity`, `run_research`, `_BRIEF_TASK` |
 | Past cases | `cases.py` | `find_past_cases`, `_CLASSES_TASK`, `_CASES_TASK` |
 | Map format the models write | `gmap.py` | `MAP_FORMAT_GUIDE`, `OUTPUT_RULES` |
-| Draft, critique, merge | `mapping.py` | `_DRAFT_TASK`, `_CRITIQUE_TASK`, `_MERGE_TASK`, `_valid_map_from` |
+| Worked example | `examples.py` | `EXAMPLE_MAP`, `EXAMPLE_NOTES` |
+| Draft, critique, merge | `mapping.py` | `_DRAFT_TASK`, `_CRITIQUE_TASK`, `_MERGE_TASK`, `apply_changes`, `_valid_map_from` |
+| Drill-down (inside the merge) | `mapping.py` | `drill_targets`, `_DRILL_BLOCK`, `DRILL_NODES`, `DRILL_MIN_SENSITIVITY` |
 | Each model's values | `mapping.py` | `collect_values`, `_VALUES_TASK` |
 | Combine | `mapping.py` | `combine`, `combine_node` |
 | When to debate | `mapping.py` | `find_contested`, `DEBATE_SPREAD_*`, `TOP_NODES`, `MIN_SENSITIVITY` |
 | Debate | `mapping.py` | `debate`, `_DEBATE_TASK` |
 | Calibration | `mapping.py` | `calibrate`, `calibration_flags`, `_CALIBRATION_TASK`, `BASE_RATE_GAP_BINARY` |
+| Engine checks | `gmap.py` | `sanity_warnings`, `NONNEGATIVE_UNITS`, `route_values` |
 | Simulation, sensitivity | `gmap.py` | `simulate`, `rank_correlation` |
 | Forecast from the map | `gmap.py` | `binary_probability`, `output_percentiles`, `option_probabilities` |
 | Comment posted to Metaculus | `mapping.py` | `reasoning_markdown` |
-| Map page | `viewer.py` | `render_html`, `save_map` |
+| Map page | `viewer.py`, `viewer_template.html` | `_layout`, `render_html`, `save_map` |
 | Scores and postmortems | `postmortem.py` | `refresh_resolutions`, `score`, `review_resolved`, `recent_lessons` |
 | Models | `llm_calls.py` | `MAP_MODEL`, `CRITIC_MODELS`, `DEBATE_MODELS`, `HELPER_MODEL`, `MODEL_SETTINGS` |
 | Spending cap | `llm_calls.py` | `RUN_BUDGET_USD`, `QUESTION_BUDGET_USD`, `check_budget` |
@@ -127,12 +150,14 @@ Plan D: mid-tier models from three labs, a cheap helper for routine steps.
 
 | Role | Model |
 |---|---|
-| Draft, merge, calibration revision, postmortems | Claude Sonnet 5.5 |
+| Draft, merge and drill-down, calibration revision, postmortems | Claude Sonnet 5.5 |
 | Structure critiques | GPT-6.2 Sol, Gemini 4 Hydrogen |
-| Values and debate | all three |
+| Values and debate (judgment nodes only) | all three |
 | Research brief, past cases, calibration check | Claude Haiku 5.5 |
 
-Expected cost is roughly $0.40 per question. Each forecast's real cost is in its comment, its map
+Expected cost is roughly $0.55 per question, including its postmortem. Most of it is the draft
+map (Sonnet writes up to 40 nodes) and the three models valuing every judgment. The merge replies
+with changed nodes only, to keep its output short. Each forecast's real cost is in its comment, its map
 page and `reports/summary.md`. The OpenRouter key is limited to the OpenAI, Anthropic and Google
 AI Studio providers, so pick models those providers serve. Check an ID with
 `curl https://openrouter.ai/api/v1/models/<id>/endpoints`.
