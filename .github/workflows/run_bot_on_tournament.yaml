@@ -9,8 +9,10 @@ permissions:
   contents: read
   actions: read
 
+# The tournament and Metaculus Cup runs share one memory artifact, so they take turns:
+# two runs saving at once would drop one run's records.
 concurrency:
-  group: ${{ github.workflow }}
+  group: bot-memory
   cancel-in-progress: false
 
 jobs:
@@ -38,24 +40,36 @@ jobs:
           key: venv-${{ runner.os }}-${{ steps.setup-python.outputs.python-version }}-${{ hashFiles('**/poetry.lock') }}
       - name: Install dependencies
         run: poetry install --no-interaction --no-root
-      - name: Restore Brier tracker
+      - name: Restore bot memory
+        # Forecast log, saved maps, postmortems and lessons from earlier runs.
+        # Falls back to the older brier-tracker artifact the first time.
         id: restore
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p reports
-          ID=$(gh api "repos/${{ github.repository }}/actions/artifacts?name=brier-tracker&per_page=1" --jq '.artifacts[0].id // empty')
-          if [ -n "$ID" ]; then
-            gh api "repos/${{ github.repository }}/actions/artifacts/${ID}/zip" > /tmp/brier-tracker.zip
-            unzip -o /tmp/brier-tracker.zip -d reports
-          fi
+          for NAME in bot-memory brier-tracker; do
+            ID=$(gh api "repos/${{ github.repository }}/actions/artifacts?name=${NAME}&per_page=1" --jq '.artifacts[0].id // empty')
+            if [ -n "$ID" ]; then
+              gh api "repos/${{ github.repository }}/actions/artifacts/${ID}/zip" > /tmp/memory.zip
+              unzip -o /tmp/memory.zip -d reports
+              break
+            fi
+          done
       - name: Run bot
         run: |
           poetry run python main.py
         env:
           METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          PERPLEXITY_API_KEY: ${{ secrets.PERPLEXITY_API_KEY }}
+          ASKNEWS_CLIENT_ID: ${{ secrets.ASKNEWS_CLIENT_ID }}
+          ASKNEWS_SECRET: ${{ secrets.ASKNEWS_SECRET }}
+          ASKNEWS_CLIENT_SECRET: ${{ secrets.ASKNEWS_CLIENT_SECRET }}
+          ASKNEWS_API_KEY: ${{ secrets.ASKNEWS_API_KEY }}
+          RUN_BUDGET_USD: ${{ vars.RUN_BUDGET_USD }}
+          QUESTION_BUDGET_USD: ${{ vars.QUESTION_BUDGET_USD }}
       - name: Upload reports
         if: always()
         uses: actions/upload-artifact@v5
@@ -63,13 +77,17 @@ jobs:
           name: tournament-reports
           path: reports/
           if-no-files-found: ignore
-      - name: Upload Brier tracker
-        # Only upload if the previous history was restored; otherwise a failed
+      - name: Save bot memory
+        # Only upload if the previous memory was restored; otherwise a failed
         # restore would replace the whole history with this run's records.
         if: always() && steps.restore.outcome == 'success'
         uses: actions/upload-artifact@v5
         with:
-          name: brier-tracker
-          path: reports/postmortem.jsonl
+          name: bot-memory
+          path: |
+            reports/postmortem.jsonl
+            reports/lessons.jsonl
+            reports/maps/
+            reports/postmortems/
           if-no-files-found: ignore
           retention-days: 90

@@ -3,7 +3,7 @@
 Most fetchers and model calls catch their own errors and return "" so one failure
 doesn't stop a tournament run. That also hides failures: a live test once published
 a forecast with no research and one of three models timed out, and still passed.
-Research and ensemble code record here; main.py reports the problems and fails the
+Research and the map pipeline record here; main.py reports the problems and fails the
 test mode when there are any.
 """
 from __future__ import annotations
@@ -23,11 +23,13 @@ def reset() -> None:
     _warnings.clear()
 
 
-def record_research(url: str, *, brief: bool, gdelt: bool) -> None:
-    if not brief:
-        _problems.append(f"{url}: research brief is empty")
-    if not gdelt:
-        _warnings.append(f"{url}: no GDELT headlines")
+def record_research(url: str, *, asknews: bool, perplexity: bool) -> None:
+    if not asknews and not perplexity:
+        _problems.append(f"{url}: no research (AskNews and Perplexity both empty)")
+    elif not asknews:
+        _warnings.append(f"{url}: no AskNews articles")
+    elif not perplexity:
+        _warnings.append(f"{url}: no Perplexity results")
 
 
 def record_models(url: str, answered: int, total: int) -> None:

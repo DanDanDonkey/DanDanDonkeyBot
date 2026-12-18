@@ -1,108 +1,141 @@
 # DanDanDonkeyBot
 
-LLM forecasting bot for the [Metaculus AI Forecasting Tournament](https://www.metaculus.com/aib/). Research is **GDELT headlines + a GPT-4o background brief** (the brief comes from the model's own knowledge; it has no live web search). Forecasts are a **3-model OpenRouter debate**, then **calibeating** (log-odds extremization with α adapted from past Brier scores, plus a community blend).
+LLM forecasting bot for the [Metaculus AI Forecasting Tournament](https://www.metaculus.com/aib/).
+
+For every question the bot builds a **probability map**, in the style of
+[Guesstimate](https://www.getguesstimate.com/): a small graph of assumptions, each with a range, a
+source and the past cases behind it, combined by formulas and simulated 20,000 times. Three models
+from three labs argue about the assumptions that matter most, and the map is checked against past
+cases from Wikipedia before it is posted. Research comes from **AskNews** and **Perplexity**.
 
 ```
 main.py          CLI (tournament / metaculus_cup / test_questions / postmortem)
-bot.py           ForecastBot adapter
-research.py      GDELT + GPT-4o brief (+ Metaculus community prior when visible)
+bot.py           ForecastBot adapter: research, then a map for every question type
+research.py      AskNews + Perplexity, summarised into a brief with numbered sources
+cases.py         Past cases and base rates from Wikipedia
+mapping.py       The pipeline: draft, critique, merge, values, debate, calibration
+gmap.py          The map engine: distributions, formulas, correlations, simulation, sensitivity
+viewer.py        One HTML page per forecast showing the map
+postmortem.py    Track record, resolution refresh, model-written postmortems and lessons
+llm_calls.py     Models, OpenRouter calls, cost tracking and the spending cap
 run_health.py    Flags forecasts made without research or with fewer than 2 models
-ensemble.py      Phase 1 forecasts + Phase 2 debate + aggregation
-llm_calls.py     Model registry and reused OpenRouter clients
-postmortem.py    Brier tracker, resolution refresh, adaptive α
+tests/           Engine tests and an end-to-end run with scripted model replies
 ```
 
-## How a run works
-
-Each scheduled run (every 20 minutes) does this. The dotted arrows are the feedback loop: binary
-forecasts are logged, and once 5 of them resolve, the logged forecasts choose α for later runs.
+## How a forecast is made
 
 ```mermaid
 flowchart TD
-    A["Restore Brier tracker<br/>saved by the last run"] --> B["Refresh resolutions<br/>from Metaculus"]
-    B --> C["Pick α<br/>1.2 until 5 binaries resolve"]
-    C --> D["Fetch open questions<br/>AI tournament + MiniBench"]
-    D --> E{"Already<br/>forecast?"}
-    E -- yes --> Z["Skip"]
-    E -- no --> R["Research brief<br/>• GDELT headlines<br/>• GPT-4o background, memory only, no web<br/>• community prediction, if Metaculus shows it"]
-    R --> T{"Question<br/>type?"}
-    T -- binary --> BIN["Debate ensemble<br/>see next diagram"]
-    T -- multiple choice --> MC["3 models answer once<br/>average each option"]
-    T -- numeric / date --> NUM["3 models answer once<br/>average each percentile"]
-    BIN & MC & NUM --> P["Post forecast + reasoning<br/>to Metaculus"]
-    BIN -.-> L["Log to reports/postmortem.jsonl"]
-    L -.-> S["Save Brier tracker<br/>restored at the start of the next run"]
+    Q["Open question"] --> R["Research<br/>AskNews + Perplexity, in parallel"]
+    R --> B["Brief with numbered sources<br/>helper model"]
+    B --> C["Past cases from Wikipedia<br/>helper model picks reference classes"]
+    C --> D["Draft map<br/>Claude Sonnet 5.5"]
+    D --> K["Structure critiques<br/>GPT-6.2 Sol, Gemini 4 Hydrogen"]
+    K --> M["Merge accepted critiques<br/>into one shared map"]
+    M --> V["Each of the 3 models<br/>fills in every assumption"]
+    V --> X["Combine: median of the<br/>models' 90% ranges, per assumption"]
+    X --> S{"Disagreement that<br/>moves the forecast?"}
+    S -- yes --> DB["Debate those assumptions<br/>each model reads the others and revises"]
+    S -- no --> CAL
+    DB --> CAL["Calibration<br/>assumptions vs their past cases,<br/>map answer vs plain base rate"]
+    CAL --> F{"Any flags?"}
+    F -- yes --> RV["Revise or justify<br/>Claude Sonnet 5.5"]
+    F -- no --> SIM
+    RV --> SIM["Simulate 20,000 times"]
+    SIM --> P["Post forecast + map summary"]
+    SIM --> H["Save map page<br/>reports/maps/"]
 ```
 
-Binary questions get the full treatment:
+The same map works for every question type. The output node is a probability for yes/no
+questions, a quantity for numeric questions, days after today for date questions, and one node
+per option for multiple choice.
+
+## How the bot learns between runs
 
 ```mermaid
-flowchart TD
-    P["Binary prompt + research brief"] --> M1["GPT-4o"] & M2["Claude Sonnet 4.6"] & M3["Gemini 4 Hydrogen"]
-    M1 & M2 & M3 --> X["Read each 'Probability: ZZ%'<br/>drop models that gave none"]
-    X --> Q{"2 or more<br/>answers?"}
-    Q -- yes --> D["Phase 2 debate<br/>each model reads all answers and revises"]
-    Q -- no --> AGG
-    D --> AGG["Average in log-odds, multiply by α<br/>pushes the result away from 50%"]
-    AGG --> BL["Blend with community<br/>40% weight, 55% on economics questions<br/>skipped when community is hidden"]
-    BL --> F["Final probability<br/>clipped to 1% to 99%"]
+flowchart LR
+    L["Forecast logged<br/>with its map"] --> W["Question resolves"]
+    W --> SC["Scored<br/>Brier, or where the outcome<br/>fell in the range"]
+    SC --> PM["Postmortem<br/>Claude Sonnet 5.5 rereads the map:<br/>which assumption was wrong?"]
+    PM --> LS["One-line lesson"]
+    LS --> NX["Added to every<br/>new map's prompt"]
 ```
 
-### Where each box lives
+The forecast log, maps, postmortems and lessons are kept between GitHub Actions runs as the
+`bot-memory` artifact.
+
+## Where each box lives
 
 Names, not line numbers, so this table stays right as the code moves.
 
 | Box | File | Function or constant |
 |---|---|---|
-| Schedule, restore and save tracker | `.github/workflows/run_bot_on_tournament.yaml` | `cron`, `brier-tracker` steps |
-| Refresh resolutions | `postmortem.py` | `refresh_resolutions` |
-| Pick α | `postmortem.py` | `choose_adaptive_alpha`, `_MIN_RESOLVED_FOR_ADAPTIVE`, `_ALPHA_GRID` |
-| Which tournaments | `main.py` | the `if run_mode == ...` branches |
-| Research | `research.py` | `run_research`, `fetch_gdelt_articles`, `fetch_web_research`, `_RESEARCH_PROMPT` |
-| Research model | `llm_calls.py` | `RESEARCH_MODEL` |
-| Binary prompt | `bot.py` | `_run_forecast_on_binary`; answer format in `ensemble.py` `_BINARY_STRUCTURE` |
-| The 3 models | `llm_calls.py` | `ENSEMBLE_MODELS`, `MODEL_SETTINGS` |
-| Debate | `ensemble.py` | `_run_debate_round`, `_PHASE2_DEBATE_STRUCTURE` |
-| Log-odds average and α | `ensemble.py` | `extremize_log_odds`; default α is `EXTREMIZATION_ALPHA` in `llm_calls.py` |
-| Community blend | `ensemble.py` | `community_anchored_blend`, `get_community_weight`, `ECON_KEYWORDS` |
-| Multiple choice | `bot.py` | `_run_forecast_on_multiple_choice` |
-| Numeric and date | `bot.py` | `_run_forecast_on_numeric`, `_run_forecast_on_date`; `ensemble.py` `average_percentile_maps` |
-| Log to tracker | `postmortem.py` | `log_prediction`, called from `bot.py` `_log_binary` |
-| Health check | `run_health.py` | `MIN_MODELS`; Test Bot fails on empty research or fewer than 2 models |
+| Research | `research.py` | `fetch_asknews`, `fetch_perplexity`, `run_research`, `_BRIEF_TASK` |
+| Past cases | `cases.py` | `find_past_cases`, `_CLASSES_TASK`, `_CASES_TASK` |
+| Map format the models write | `gmap.py` | `MAP_FORMAT_GUIDE`, `OUTPUT_RULES` |
+| Draft, critique, merge | `mapping.py` | `_DRAFT_TASK`, `_CRITIQUE_TASK`, `_MERGE_TASK`, `_valid_map_from` |
+| Each model's values | `mapping.py` | `collect_values`, `_VALUES_TASK` |
+| Combine | `mapping.py` | `combine`, `combine_node` |
+| When to debate | `mapping.py` | `find_contested`, `DEBATE_SPREAD_*`, `TOP_NODES`, `MIN_SENSITIVITY` |
+| Debate | `mapping.py` | `debate`, `_DEBATE_TASK` |
+| Calibration | `mapping.py` | `calibrate`, `calibration_flags`, `_CALIBRATION_TASK`, `BASE_RATE_GAP_BINARY` |
+| Simulation, sensitivity | `gmap.py` | `simulate`, `rank_correlation` |
+| Forecast from the map | `gmap.py` | `binary_probability`, `output_percentiles`, `option_probabilities` |
+| Comment posted to Metaculus | `mapping.py` | `reasoning_markdown` |
+| Map page | `viewer.py` | `render_html`, `save_map` |
+| Scores and postmortems | `postmortem.py` | `refresh_resolutions`, `score`, `review_resolved`, `recent_lessons` |
+| Models | `llm_calls.py` | `MAP_MODEL`, `CRITIC_MODELS`, `DEBATE_MODELS`, `HELPER_MODEL`, `MODEL_SETTINGS` |
+| Spending cap | `llm_calls.py` | `RUN_BUDGET_USD`, `QUESTION_BUDGET_USD`, `check_budget` |
 
 ## Setup
 
 ```bash
 poetry install
-cp .env.template .env   # set METACULUS_TOKEN and OPENROUTER_API_KEY
+cp .env.template .env
 ```
 
-Required env vars:
+Repository secrets (Settings, Secrets and variables, Actions):
 
-- `METACULUS_TOKEN` — from https://www.metaculus.com/aib
-- `OPENROUTER_API_KEY` — covers GPT-4o research and the three forecast models (OpenAI, Anthropic, Google)
+- `METACULUS_TOKEN`: from https://www.metaculus.com/aib
+- `OPENROUTER_API_KEY`: all the map, debate and helper models
+- `PERPLEXITY_API_KEY`: called directly, since the OpenRouter key can't reach Perplexity
+- `ASKNEWS_CLIENT_ID` and `ASKNEWS_SECRET` (or `ASKNEWS_CLIENT_SECRET`), or `ASKNEWS_API_KEY`
+
+Optional repository variables: `RUN_BUDGET_USD` (default 5) and `QUESTION_BUDGET_USD` (default 1.5).
+A run stops starting new model calls once it passes its cap; questions it didn't reach are picked
+up by the next run.
 
 ## Run
 
 ```bash
-poetry run python main.py --mode test_questions   # no publish
-poetry run python main.py                         # AI tournament + minibench
+poetry run python main.py --mode test_questions   # one question of each type, no publishing
+poetry run python main.py                         # AI tournament + MiniBench
 poetry run python main.py --mode metaculus_cup
-poetry run python main.py --mode postmortem
-poetry run python -m unittest test_calibration.py
+poetry run python main.py --mode postmortem       # refresh resolutions, write postmortems
+poetry run python -m unittest discover -s tests -t .
 ```
 
-`--mode test_questions` does not publish, and exits with an error if any forecast had an empty research brief or fewer than 2 usable model answers. Tournament mode skips questions already forecasted. Each run restores the Brier tracker (`reports/postmortem.jsonl`), refreshes Metaculus resolutions, and writes `reports/brier_tracker.md`. GitHub Actions persist that JSONL as the `brier-tracker` artifact so α can adapt across tournament jobs.
+`--mode test_questions` picks one open binary, numeric, multiple choice and date question from the
+bot-testing area, forecasts without publishing, and fails if any forecast had no research or fewer
+than 2 models answering. Every run writes `reports/summary.md` (with links to each map page),
+`reports/track_record.md`, and the map pages in `reports/maps/`. Download them from the run's
+artifacts and open the `.html` files in a browser.
 
-Adaptive α stays at **1.2** until **5** binary questions have resolved, then picks the value in `[0.8, 1.8]` that would have minimized historical Brier.
+## Models and cost
 
-## Models
+Plan D: mid-tier models from three labs, a cheap helper for routine steps.
 
-Swap IDs in `llm_calls.py`. Per-model request settings (Gemini runs at low reasoning effort with a 300s timeout) live in `MODEL_SETTINGS` there.
+| Role | Model |
+|---|---|
+| Draft, merge, calibration revision, postmortems | Claude Sonnet 5.5 |
+| Structure critiques | GPT-6.2 Sol, Gemini 4 Hydrogen |
+| Values and debate | all three |
+| Research brief, past cases, calibration check | Claude Haiku 5.5 |
 
-- Research: `openrouter/openai/gpt-4o`
-- Ensemble: GPT-4o, Claude Sonnet 4.6, Gemini 4 Hydrogen
+Expected cost is roughly $0.40 per question. Each forecast's real cost is in its comment, its map
+page and `reports/summary.md`. The OpenRouter key is limited to the OpenAI, Anthropic and Google
+AI Studio providers, so pick models those providers serve. Check an ID with
+`curl https://openrouter.ai/api/v1/models/<id>/endpoints`.
 
-The OpenRouter key is limited to the OpenAI, Anthropic and Google AI Studio providers, so pick models those providers serve. Check an ID with `curl https://openrouter.ai/api/v1/models/<id>/endpoints`.
-
-Tournament IDs come from `forecasting-tools` (`MetaculusClient.CURRENT_*`), so bump that package each season to follow the current tournaments.
+Tournament IDs come from `forecasting-tools` (`MetaculusClient.CURRENT_*`), so bump that package
+each season to follow the current tournaments.

@@ -1,3 +1,15 @@
+"""Track record and postmortems.
+
+- Every forecast is logged to reports/postmortem.jsonl with a pointer to its saved map.
+- Each run refreshes resolutions from Metaculus and scores resolved forecasts:
+  Brier for binary and multiple choice; for numeric and date questions, where the
+  outcome fell in the forecast distribution and whether it landed inside the 90% range.
+- For newly resolved questions, MAP_MODEL rereads the saved map and writes a postmortem:
+  which assumptions were wrong and what to do differently. Its one-line lessons are fed
+  into future map drafts.
+"""
+from __future__ import annotations
+
 import json
 import logging
 import os
@@ -6,466 +18,348 @@ import threading
 from datetime import datetime, timezone
 from typing import Optional
 
-from llm_calls import COMMUNITY_WEIGHT_DEFAULT, EXTREMIZATION_ALPHA
+import numpy as np
+
+from llm_calls import MAP_MODEL, chat
 
 logger = logging.getLogger(__name__)
 
-_DEFAULT_PATH = "reports/postmortem.jsonl"
-_TRACKER_MD_PATH = "reports/brier_tracker.md"
-_MIN_RESOLVED_FOR_ADAPTIVE = 5
-_ALPHA_GRID = [round(x * 0.1, 1) for x in range(8, 19)]  # 0.8 .. 1.8
+REPORTS = "reports"
+_DEFAULT_PATH = os.path.join(REPORTS, "postmortem.jsonl")
+TRACK_RECORD_PATH = os.path.join(REPORTS, "track_record.md")
+POSTMORTEM_DIR = os.path.join(REPORTS, "postmortems")
+LESSONS_PATH = os.path.join(REPORTS, "lessons.jsonl")
+MAX_REVIEWS_PER_RUN = 5
+LESSONS_IN_PROMPT = 10
 _POST_ID_RE = re.compile(r"/questions/(\d+)")
 _file_lock = threading.Lock()
-_alpha_cache: tuple[float, dict] | None = None
 
 
 def _postmortem_path() -> str:
     return os.environ.get("DANDAN_POSTMORTEM_PATH", _DEFAULT_PATH)
 
 
-def _load_all(path: str | None = None) -> list[dict]:
-    path = path or _postmortem_path()
+def _load_jsonl(path: str) -> list[dict]:
     if not os.path.exists(path):
         return []
-    records = []
+    out = []
     with open(path) as f:
         for line in f:
             line = line.strip()
             if not line:
                 continue
             try:
-                records.append(json.loads(line))
+                out.append(json.loads(line))
             except json.JSONDecodeError:
-                logger.warning(f"Skipping malformed postmortem line: {line[:80]}")
-    return records
+                logger.warning(f"Skipping malformed line in {path}: {line[:80]}")
+    return out
+
+
+def _load_all(path: str | None = None) -> list[dict]:
+    return _load_jsonl(path or _postmortem_path())
 
 
 def _save_all(records: list[dict], path: str | None = None) -> None:
     path = path or _postmortem_path()
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    tmp_path = path + ".tmp"
-    with open(tmp_path, "w") as f:
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
         for rec in records:
-            f.write(json.dumps(rec) + "\n")
-    os.replace(tmp_path, path)
+            f.write(json.dumps(rec, default=str) + "\n")
+    os.replace(tmp, path)
 
 
-def _post_id_from_url(url: str) -> Optional[int]:
+def post_id_from_url(url: str) -> Optional[int]:
     match = _POST_ID_RE.search(url or "")
     return int(match.group(1)) if match else None
 
 
-def _round_prob(value: Optional[float]) -> Optional[float]:
-    if value is None:
-        return None
-    return round(float(value), 4)
+###############################################################################
+# LOGGING
+###############################################################################
 
 
 def log_prediction(
+    *,
     question_url: str,
     question_text: str,
-    prediction: float,
-    community_pred: Optional[float],
-    ensemble_pred: float,
-    question_type: str = "binary",
-    metadata: dict | None = None,
-    alpha: float | None = None,
-    community_weight: float | None = None,
+    question_type: str,
+    prediction,
+    map_path: str | None,
+    cost_usd: float | None = None,
+    options: list[str] | None = None,
 ) -> None:
-    from ensemble import get_community_weight
-
-    extra = metadata or {}
+    """prediction: float (binary), {option: p} (multiple choice) or
+    [[percentile, value], ...] (numeric; dates as unix timestamps)."""
     record = {
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "question_url": question_url,
-        "question_text": question_text[:200],
+        "question_text": question_text[:300],
         "question_type": question_type,
-        "prediction": _round_prob(prediction),
-        "community_pred": _round_prob(community_pred),
-        "ensemble_pred": _round_prob(ensemble_pred),
-        "alpha": round(float(alpha if alpha is not None else EXTREMIZATION_ALPHA), 3),
-        "community_weight": (
-            community_weight
-            if community_weight is not None
-            else get_community_weight(question_text)
-        ),
+        "prediction": prediction,
+        "options": options,
+        "map_path": map_path,
+        "cost_usd": cost_usd,
         "resolution": None,
-        "brier_score": None,
-        "community_brier": None,
-        **extra,
+        "score": None,
+        "reviewed": False,
     }
     with _file_lock:
-        records = _load_all()
-        kept = []
-        for existing in records:
-            same_url = existing.get("question_url") == question_url
-            unresolved = existing.get("resolution") is None
-            if same_url and unresolved:
-                continue
-            kept.append(existing)
+        kept = [
+            r for r in _load_all()
+            if not (r.get("question_url") == question_url and r.get("resolution") is None)
+        ]
         kept.append(record)
         _save_all(kept)
-    logger.info(f"  Postmortem logged: {question_url}")
+    logger.info(f"  Logged forecast for {question_url}")
 
 
-def _binary_outcome(question) -> Optional[float]:
+###############################################################################
+# RESOLUTIONS AND SCORES
+###############################################################################
+
+
+def _resolution_of(question, qtype: str):
+    """Returns ("canceled", None), ("ok", value) or (None, None) if unresolved."""
     typed = getattr(question, "typed_resolution", None)
-    if typed is True:
-        return 1.0
-    if typed is False:
+    if typed is None:
+        return None, None
+    kind = type(typed).__name__
+    if kind == "CanceledResolution":
+        return "canceled", None
+    if kind == "OutOfBoundsResolution":
+        return "ok", typed.value  # "above_upper_bound" / "below_lower_bound"
+    if qtype == "binary" and isinstance(typed, bool):
+        return "ok", 1.0 if typed else 0.0
+    if qtype == "date" and isinstance(typed, datetime):
+        return "ok", typed.timestamp()
+    if qtype == "numeric" and isinstance(typed, (int, float)):
+        return "ok", float(typed)
+    if qtype == "multiple_choice" and isinstance(typed, str):
+        return "ok", typed
+    return None, None
+
+
+def percentile_of_outcome(percentiles: list[list[float]], outcome) -> float:
+    """Where the outcome fell in the forecast: 0 = below everything, 1 = above everything."""
+    if outcome == "below_lower_bound":
         return 0.0
-    raw = getattr(question, "resolution_string", None)
-    if isinstance(raw, str):
-        lowered = raw.strip().lower()
-        if lowered == "yes":
-            return 1.0
-        if lowered == "no":
-            return 0.0
-    return None
+    if outcome == "above_upper_bound":
+        return 1.0
+    ps = [p for p, _ in percentiles]
+    vs = [v for _, v in percentiles]
+    x = float(outcome)
+    if x <= vs[0]:
+        return ps[0] / 2
+    if x >= vs[-1]:
+        return (1 + ps[-1]) / 2
+    return float(np.interp(x, vs, ps))
 
 
-def _is_canceled(question) -> bool:
-    raw = getattr(question, "resolution_string", None)
-    if isinstance(raw, str) and raw.strip().lower() in {"annulled", "ambiguous"}:
-        return True
-    typed = getattr(question, "typed_resolution", None)
-    name = type(typed).__name__ if typed is not None else ""
-    return name == "CanceledResolution" or getattr(typed, "value", None) in {
-        "annulled",
-        "ambiguous",
-    }
+def score(rec: dict, outcome) -> dict:
+    qtype, pred = rec.get("question_type"), rec.get("prediction")
+    if qtype == "binary":
+        return {"brier": round((float(pred) - float(outcome)) ** 2, 6)}
+    if qtype == "multiple_choice":
+        probs = pred or {}
+        brier = sum((p - (1.0 if opt == outcome else 0.0)) ** 2 for opt, p in probs.items())
+        return {"brier": round(brier, 6), "p_outcome": round(float(probs.get(outcome, 0.0)), 4)}
+    pit = percentile_of_outcome(pred, outcome)
+    return {"outcome_percentile": round(pit, 4), "in_90_range": 0.05 <= pit <= 0.95}
 
 
 def refresh_resolutions(client, path: str | None = None) -> int:
-    """Fill in Metaculus yes/no resolutions and Brier scores. Returns rows updated."""
+    """Fill in Metaculus resolutions and scores. Returns how many records changed."""
     updated = 0
     with _file_lock:
         records = _load_all(path)
         for rec in records:
             if rec.get("resolution") is not None:
                 continue
-            if rec.get("question_type", "binary") != "binary":
-                continue
-            url = rec.get("question_url") or ""
-            post_id = _post_id_from_url(url)
+            post_id = post_id_from_url(rec.get("question_url") or "")
             if post_id is None:
                 continue
             try:
                 question = client.get_question_by_post_id(post_id)
             except Exception as e:
-                logger.warning(f"Could not refresh {url}: {e}")
+                logger.warning(f"Could not refresh {rec.get('question_url')}: {e}")
                 continue
-            if _is_canceled(question):
+            status, value = _resolution_of(question, rec.get("question_type", "binary"))
+            if status is None:
+                continue
+            if status == "canceled":
                 rec["resolution"] = "canceled"
-                rec["brier_score"] = None
-                rec["community_brier"] = None
-                updated += 1
-                continue
-            outcome = _binary_outcome(question)
-            if outcome is None:
-                continue
-            rec["resolution"] = outcome
-            pred = rec.get("prediction")
-            if isinstance(pred, (int, float)):
-                rec["brier_score"] = round((float(pred) - outcome) ** 2, 6)
-            comm = rec.get("community_pred")
-            if isinstance(comm, (int, float)):
-                rec["community_brier"] = round((float(comm) - outcome) ** 2, 6)
+            else:
+                rec["resolution"] = value
+                try:
+                    rec["score"] = score(rec, value)
+                except Exception as e:
+                    logger.warning(f"Could not score {rec.get('question_url')}: {e}")
+            rec["resolved_at"] = datetime.now(timezone.utc).isoformat()
             updated += 1
-            logger.info(
-                f"  Resolved {url}: outcome={outcome} brier={rec.get('brier_score')}"
-            )
+            logger.info(f"  Resolved {rec.get('question_url')}: {rec['resolution']} {rec.get('score')}")
         if updated:
             _save_all(records, path)
-            global _alpha_cache
-            _alpha_cache = None
     return updated
 
 
-def _resolved_binary(records: list[dict]) -> list[dict]:
-    resolved = []
-    for rec in records:
-        if rec.get("question_type", "binary") != "binary":
+###############################################################################
+# MAP POSTMORTEMS
+###############################################################################
+
+_REVIEW_TASK = """
+This question has resolved. Here is the probability map the bot used, with its forecast.
+
+Outcome: {outcome}
+Score: {score}
+
+Write a short postmortem in markdown:
+1. **What happened** in one or two sentences.
+2. **Assumptions that were wrong**: name the node ids, what the map assumed, and what
+   turned out to be true. Say whether the evidence at the time could have shown it.
+3. **Structure**: was a path to the actual outcome missing or mis-weighted?
+4. **Was this luck or a mistake?** A good forecast can still miss.
+5. End with exactly one line starting "LESSON:" giving one concrete, reusable rule for
+   building future maps. If there is nothing to learn, write "LESSON: none".
+"""
+
+
+def _outcome_text(rec: dict) -> str:
+    res = rec.get("resolution")
+    if rec.get("question_type") == "date" and isinstance(res, (int, float)):
+        return datetime.fromtimestamp(res, timezone.utc).strftime("%Y-%m-%d")
+    return str(res)
+
+
+def _slug_for(rec: dict) -> str:
+    pid = post_id_from_url(rec.get("question_url") or "")
+    return str(pid) if pid else re.sub(r"\W+", "-", rec.get("question_text", "q"))[:60]
+
+
+async def review_resolved(max_reviews: int = MAX_REVIEWS_PER_RUN) -> int:
+    """Write postmortems for resolved, unreviewed forecasts that have a saved map."""
+    with _file_lock:
+        records = _load_all()
+    todo = [
+        r for r in records
+        if r.get("resolution") not in (None, "canceled")
+        and not r.get("reviewed")
+        and r.get("map_path") and os.path.exists(r["map_path"])
+    ][:max_reviews]
+    done = 0
+    for rec in todo:
+        with open(rec["map_path"]) as f:
+            saved = json.load(f)
+        context = json.dumps(
+            {k: saved.get(k) for k in (
+                "question", "final_map", "final_forecast", "sensitivity", "contested",
+                "debate_arguments", "calibration", "past_cases",
+            )},
+            indent=1, default=str,
+        )[:60_000]
+        try:
+            result = await chat(
+                MAP_MODEL,
+                _REVIEW_TASK.format(outcome=_outcome_text(rec), score=json.dumps(rec.get("score"))),
+                shared="# Saved map record\n" + context,
+                step="postmortem",
+                max_tokens=2000,
+            )
+        except Exception as e:
+            logger.warning(f"Postmortem stopped: {e}")
+            break
+        if not result.text.strip():
             continue
-        resolution = rec.get("resolution")
-        if resolution not in (0, 1, 0.0, 1.0):
-            continue
-        if rec.get("prediction") is None:
-            continue
-        resolved.append(rec)
-    return resolved
-
-
-def _model_prob_list(rec: dict) -> list[float]:
-    raw = rec.get("model_probs") or {}
-    if isinstance(raw, dict):
-        values = [float(v) for v in raw.values() if isinstance(v, (int, float))]
-        if values:
-            return values
-    ensemble_pred = rec.get("ensemble_pred")
-    if isinstance(ensemble_pred, (int, float)):
-        return [float(ensemble_pred)]
-    return []
-
-
-def replay_prediction(rec: dict, alpha: float) -> Optional[float]:
-    from ensemble import community_anchored_blend, extremize_log_odds
-
-    probs = _model_prob_list(rec)
-    if not probs:
-        return None
-    ensemble_pred = extremize_log_odds(probs, alpha=alpha)
-    weight = rec.get("community_weight")
-    if not isinstance(weight, (int, float)):
-        weight = COMMUNITY_WEIGHT_DEFAULT
-    return community_anchored_blend(
-        ensemble_pred,
-        rec.get("community_pred"),
-        float(weight),
-        log=False,
-    )
-
-
-def choose_adaptive_alpha(*, force: bool = False) -> tuple[float, dict]:
-    """Pick log-odds α that would have minimized Brier on resolved questions."""
-    global _alpha_cache
-    if _alpha_cache is not None and not force:
-        return _alpha_cache
-
-    records = _resolved_binary(_load_all())
-    usable = [r for r in records if _model_prob_list(r)]
-    info = {
-        "n_resolved": len(records),
-        "n_usable": len(usable),
-        "min_needed": _MIN_RESOLVED_FOR_ADAPTIVE,
-        "source": "default",
-        "best_brier": None,
-        "default_brier": None,
-        "grid": {},
-    }
-    if len(usable) < _MIN_RESOLVED_FOR_ADAPTIVE:
-        info["source"] = (
-            f"default (need {_MIN_RESOLVED_FOR_ADAPTIVE} resolved, have {len(usable)})"
+        os.makedirs(POSTMORTEM_DIR, exist_ok=True)
+        path = os.path.join(POSTMORTEM_DIR, f"{_slug_for(rec)}.md")
+        with open(path, "w") as f:
+            f.write(f"# {rec.get('question_text')}\n\n{rec.get('question_url')}\n\n{result.text}\n")
+        lesson = next(
+            (ln.split(":", 1)[1].strip() for ln in result.text.splitlines() if ln.strip().upper().startswith("LESSON:")),
+            "",
         )
-        _alpha_cache = (EXTREMIZATION_ALPHA, info)
-        return _alpha_cache
-
-    def mean_brier(alpha: float) -> Optional[float]:
-        scores = []
-        for rec in usable:
-            replayed = replay_prediction(rec, alpha)
-            if replayed is None:
-                continue
-            scores.append((replayed - float(rec["resolution"])) ** 2)
-        if not scores:
-            return None
-        return sum(scores) / len(scores)
-
-    default_brier = mean_brier(EXTREMIZATION_ALPHA)
-    best_alpha = EXTREMIZATION_ALPHA
-    best_brier = default_brier if default_brier is not None else float("inf")
-    grid = {}
-    for alpha in _ALPHA_GRID:
-        score = mean_brier(alpha)
-        if score is None:
-            continue
-        grid[str(alpha)] = round(score, 6)
-        closer_to_default = abs(alpha - EXTREMIZATION_ALPHA) < abs(
-            best_alpha - EXTREMIZATION_ALPHA
-        )
-        if score < best_brier - 1e-9 or (
-            abs(score - best_brier) <= 1e-9 and closer_to_default
-        ):
-            best_alpha = alpha
-            best_brier = score
-
-    info.update(
-        {
-            "source": "adaptive",
-            "best_brier": round(best_brier, 6) if best_brier != float("inf") else None,
-            "default_brier": round(default_brier, 6) if default_brier is not None else None,
-            "grid": grid,
-        }
-    )
-    logger.info(
-        f"Adaptive α={best_alpha:.2f} (default {EXTREMIZATION_ALPHA:.2f}, "
-        f"n={len(usable)}, brier={info['best_brier']} vs default {info['default_brier']})"
-    )
-    _alpha_cache = (best_alpha, info)
-    return _alpha_cache
+        if lesson and lesson.lower() != "none":
+            os.makedirs(REPORTS, exist_ok=True)
+            with open(LESSONS_PATH, "a") as f:
+                f.write(json.dumps({"lesson": lesson, "question_url": rec.get("question_url"),
+                                    "date": datetime.now(timezone.utc).date().isoformat()}) + "\n")
+        _mark_reviewed(rec.get("question_url"), path)
+        done += 1
+    return done
 
 
-def compute_postmortem_stats(postmortem_path: str | None = None) -> dict:
-    path = postmortem_path or _postmortem_path()
-    if not os.path.exists(path):
-        return {"error": "No postmortem file found"}
+def _mark_reviewed(url: str, path: str) -> None:
+    with _file_lock:
+        records = _load_all()
+        for r in records:
+            if r.get("question_url") == url and r.get("resolution") is not None:
+                r["reviewed"] = True
+                r["review_path"] = path
+        _save_all(records)
 
+
+def recent_lessons(n: int = LESSONS_IN_PROMPT) -> list[str]:
+    return [x["lesson"] for x in _load_jsonl(LESSONS_PATH)[-n:] if x.get("lesson")]
+
+
+###############################################################################
+# SUMMARY
+###############################################################################
+
+
+def compute_stats(path: str | None = None) -> dict:
     records = _load_all(path)
-    resolved = _resolved_binary(records)
-    open_count = sum(
-        1
-        for r in records
-        if r.get("resolution") is None and r.get("question_type", "binary") == "binary"
-    )
-    canceled = sum(1 for r in records if r.get("resolution") == "canceled")
-
-    if not resolved:
-        alpha, alpha_info = choose_adaptive_alpha()
-        return {
-            "error": "No resolved predictions found",
-            "n_open": open_count,
-            "n_canceled": canceled,
-            "alpha": alpha,
-            "alpha_source": alpha_info.get("source"),
-        }
-
-    brier_scores = [
-        float(r["brier_score"])
-        if r.get("brier_score") is not None
-        else (float(r["prediction"]) - float(r["resolution"])) ** 2
-        for r in resolved
-    ]
-    avg_brier = sum(brier_scores) / len(brier_scores)
-
-    by_type: dict[str, list[float]] = {}
-    for rec, score in zip(resolved, brier_scores):
-        qt = rec.get("question_type", "binary")
-        by_type.setdefault(qt, []).append(score)
-    brier_by_type = {k: sum(v) / len(v) for k, v in by_type.items()}
-
-    community_brier = [
-        float(r["community_brier"])
-        if r.get("community_brier") is not None
-        else (float(r["community_pred"]) - float(r["resolution"])) ** 2
-        for r in resolved
-        if r.get("community_pred") is not None
-    ]
-    avg_community_brier = (
-        sum(community_brier) / len(community_brier) if community_brier else None
-    )
-
-    bins: dict[float, list[float]] = {}
-    for rec in resolved:
-        bin_key = round(float(rec["prediction"]) * 10) / 10
-        bins.setdefault(bin_key, []).append(float(rec["resolution"]))
-    calibration = {
-        str(k): {"predicted": k, "actual": sum(v) / len(v), "count": len(v)}
-        for k, v in sorted(bins.items())
-    }
-
-    alpha, alpha_info = choose_adaptive_alpha()
-    recommendations = []
-    if avg_community_brier is not None:
-        if avg_brier > avg_community_brier * 1.1:
-            recommendations.append(
-                f"Bot Brier ({avg_brier:.4f}) > Community ({avg_community_brier:.4f}). "
-                f"Consider increasing COMMUNITY_WEIGHT_DEFAULT above {COMMUNITY_WEIGHT_DEFAULT}."
-            )
-        elif avg_brier < avg_community_brier * 0.95:
-            recommendations.append(
-                "Bot outperforming community — current community weight may be too high."
-            )
-    if alpha_info.get("source") == "adaptive" and alpha != EXTREMIZATION_ALPHA:
-        recommendations.append(
-            f"Adaptive α={alpha:.2f} beats default {EXTREMIZATION_ALPHA:.2f} "
-            f"on {alpha_info.get('n_usable')} resolved questions."
-        )
-
-    recent = sorted(resolved, key=lambda r: r.get("timestamp") or "", reverse=True)[:10]
-    recent_rows = [
-        {
-            "question": r.get("question_text", "")[:80],
-            "url": r.get("question_url", ""),
-            "prediction": r.get("prediction"),
-            "community": r.get("community_pred"),
-            "resolution": r.get("resolution"),
-            "brier": r.get("brier_score"),
-            "community_brier": r.get("community_brier"),
-        }
-        for r in recent
-    ]
-
-    return {
+    resolved = [r for r in records if r.get("resolution") not in (None, "canceled") and r.get("score")]
+    stats: dict = {
+        "n_logged": len(records),
+        "n_open": sum(1 for r in records if r.get("resolution") is None),
+        "n_canceled": sum(1 for r in records if r.get("resolution") == "canceled"),
         "n_resolved": len(resolved),
-        "n_open": open_count,
-        "n_canceled": canceled,
-        "avg_brier": round(avg_brier, 4),
-        "brier_by_type": brier_by_type,
-        "avg_community_brier": round(avg_community_brier, 4) if avg_community_brier else None,
-        "calibration_bins": calibration,
-        "alpha": alpha,
-        "alpha_source": alpha_info.get("source"),
-        "alpha_info": alpha_info,
-        "recommendations": recommendations,
-        "recent_resolved": recent_rows,
+        "total_cost_usd": round(sum(float(r.get("cost_usd") or 0) for r in records), 2),
     }
+    for qtype in ("binary", "multiple_choice"):
+        briers = [r["score"]["brier"] for r in resolved if r.get("question_type") == qtype]
+        if briers:
+            stats[f"{qtype}_n"] = len(briers)
+            stats[f"{qtype}_brier"] = round(sum(briers) / len(briers), 4)
+    cont = [r["score"] for r in resolved if r.get("question_type") in ("numeric", "date")]
+    if cont:
+        stats["continuous_n"] = len(cont)
+        stats["continuous_in_90_range"] = round(sum(1 for s in cont if s.get("in_90_range")) / len(cont), 3)
+    return stats
 
 
-def write_brier_tracker(output_path: str = _TRACKER_MD_PATH) -> None:
-    stats = compute_postmortem_stats()
-    os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
-    now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-    alpha = stats.get("alpha", EXTREMIZATION_ALPHA)
-    source = stats.get("alpha_source", "default")
-    md = [
-        "# Brier Tracker",
-        f"*Updated: {now}*",
-        f"*Calibeating α: {alpha:.2f} ({source})*",
+def write_track_record(output_path: str = TRACK_RECORD_PATH) -> None:
+    stats = compute_stats()
+    records = _load_all()
+    lines = [
+        "# DanDanDonkeyBot track record",
+        f"*Updated {datetime.now(timezone.utc):%Y-%m-%d %H:%M} UTC*",
         "",
+        f"- Forecasts logged: {stats['n_logged']} (open {stats['n_open']}, resolved {stats['n_resolved']}, canceled {stats['n_canceled']})",
+        f"- Model cost of logged forecasts: ${stats['total_cost_usd']:.2f}",
     ]
-    if "error" in stats and stats.get("n_resolved") is None:
-        md += [
-            stats["error"],
-            f"- Open (unresolved) forecasts: {stats.get('n_open', 0)}",
-            f"- Canceled: {stats.get('n_canceled', 0)}",
-            "",
-            "Adaptive α stays at the default until enough questions resolve.",
-        ]
-    else:
-        comm = stats.get("avg_community_brier")
-        comm_str = f"{comm:.4f}" if isinstance(comm, float) else "N/A"
-        md += [
-            "| Metric | Value |",
-            "|--------|-------|",
-            f"| Resolved | {stats.get('n_resolved', 0)} |",
-            f"| Open | {stats.get('n_open', 0)} |",
-            f"| Canceled | {stats.get('n_canceled', 0)} |",
-            f"| Bot Brier | {stats.get('avg_brier', 'N/A')} |",
-            f"| Community Brier | {comm_str} |",
-            f"| Adaptive α | {alpha:.2f} |",
-            "",
-        ]
-        if stats.get("recommendations"):
-            md += ["## Recommendations", ""]
-            md.extend(f"- {rec}" for rec in stats["recommendations"])
-            md.append("")
-        recent = stats.get("recent_resolved") or []
-        if recent:
-            md += [
-                "## Recent resolved",
-                "",
-                "| Question | Pred | Community | Resolution | Bot Brier | Comm Brier |",
-                "|----------|------|-----------|------------|-----------|------------|",
-            ]
-            for row in recent:
-                q = row["question"]
-                if row.get("url"):
-                    q = f"[{q}]({row['url']})"
-                pred = f"{row['prediction'] * 100:.1f}%" if row.get("prediction") is not None else "N/A"
-                comm_cell = (
-                    f"{row['community'] * 100:.1f}%"
-                    if row.get("community") is not None
-                    else "N/A"
-                )
-                res = "Yes" if row.get("resolution") == 1 else "No"
-                brier = f"{row['brier']:.4f}" if row.get("brier") is not None else "N/A"
-                cb = (
-                    f"{row['community_brier']:.4f}"
-                    if row.get("community_brier") is not None
-                    else "N/A"
-                )
-                md.append(f"| {q} | {pred} | {comm_cell} | {res} | {brier} | {cb} |")
-
+    if "binary_brier" in stats:
+        lines.append(f"- Binary Brier: {stats['binary_brier']} over {stats['binary_n']} (always saying 50% scores 0.25; lower is better)")
+    if "multiple_choice_brier" in stats:
+        lines.append(f"- Multiple choice Brier: {stats['multiple_choice_brier']} over {stats['multiple_choice_n']}")
+    if "continuous_in_90_range" in stats:
+        lines.append(
+            f"- Numeric and date: outcome inside the 90% range {stats['continuous_in_90_range'] * 100:.0f}% of the time "
+            f"over {stats['continuous_n']} (well calibrated is about 90%)"
+        )
+    resolved = [r for r in records if r.get("resolution") not in (None, "canceled")]
+    if resolved:
+        lines += ["", "## Resolved", "", "| Question | Type | Outcome | Score | Postmortem |", "|---|---|---|---|---|"]
+        for r in resolved[-50:]:
+            review = f"[read]({os.path.relpath(r['review_path'], REPORTS)})" if r.get("review_path") else ""
+            lines.append(
+                f"| [{r.get('question_text', '')[:70]}]({r.get('question_url')}) | {r.get('question_type')} | "
+                f"{_outcome_text(r)} | {json.dumps(r.get('score'))} | {review} |"
+            )
+    lessons = recent_lessons()
+    if lessons:
+        lines += ["", "## Recent lessons fed into new maps", ""] + [f"- {x}" for x in lessons]
+    os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
     with open(output_path, "w") as f:
-        f.write("\n".join(md) + "\n")
-    logger.info(f"Brier tracker saved to {output_path}")
+        f.write("\n".join(lines) + "\n")

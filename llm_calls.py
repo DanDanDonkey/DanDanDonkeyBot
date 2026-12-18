@@ -1,51 +1,130 @@
+"""Model registry, OpenRouter calls, cost tracking and the spending cap.
+
+Every model call goes through `chat`, which:
+- puts the shared context (question, research, past cases, map) first so providers can
+  cache it, and marks it for Anthropic's cache explicitly
+- records what each call cost, as reported by OpenRouter
+- refuses to start a call once the run or the current question is over budget
+"""
+from __future__ import annotations
+
+import asyncio
+import contextvars
+import json
 import logging
 import os
-from typing import Optional
+import re
+from dataclasses import dataclass, field
 
 from forecasting_tools import GeneralLlm
 
 logger = logging.getLogger(__name__)
 
 ###############################################################################
-# CONSTANTS
+# MODELS (plan D: mid-tier models from three labs, a cheap helper for routine steps)
 ###############################################################################
 
-EXTREMIZATION_ALPHA = 1.2
-COMMUNITY_WEIGHT_DEFAULT = 0.40
-COMMUNITY_WEIGHT_ECON = 0.55
-
-MAX_TOKENS_RESEARCH = 1500
-MAX_TOKENS_FORECAST = 3000
-
-_EXTERNAL_DATA_CAP = 6000
-_GDELT_CAP = 1500
-_SONAR_CAP = 4000
-
-###############################################################################
-# MODEL REGISTRY
-###############################################################################
-
-RESEARCH_MODEL = "openrouter/openai/gpt-4o"
-PARSER_MODEL = "openrouter/openai/gpt-4o"
-
-ENSEMBLE_MODELS = {
-    "GPT-4o": "openrouter/openai/gpt-4o",
-    "Claude-Sonnet": "openrouter/anthropic/claude-sonnet-4.6",
-    "Gemini": "openrouter/google/gemini-4-hydrogen",
+# Drafts the map, merges critiques, answers calibration flags, writes postmortems.
+MAP_MODEL = "anthropic/claude-sonnet-5.5"
+# Critique the drafted map's structure.
+CRITIC_MODELS = {
+    "GPT-6.2 Sol": "openai/gpt-6.2-sol",
+    "Gemini 4 Hydrogen": "google/gemini-4-hydrogen",
 }
+# Each fills in its own values for the shared map, then debates contested nodes.
+DEBATE_MODELS = {
+    "Claude Sonnet 5.5": MAP_MODEL,
+    "GPT-6.2 Sol": "openai/gpt-6.2-sol",
+    "Gemini 4 Hydrogen": "google/gemini-4-hydrogen",
+}
+# Routine reading and formatting: research brief, Wikipedia cases, calibration checks.
+HELPER_MODEL = "anthropic/claude-haiku-5.5"
+# Perplexity is called with its own key (the OpenRouter key can't reach it).
+PERPLEXITY_MODEL = "sonar"
 
-# Per-model request settings. Gemini 4 Hydrogen is a reasoning model: at its default
-# effort it used the whole 180s timeout without answering, so ask for low effort
-# (OpenRouter's "reasoning" request field) and allow it longer.
+# Per-model request settings. Gemini 4 Hydrogen used its whole timeout at default
+# reasoning effort, so it runs at low effort with a longer timeout.
 MODEL_SETTINGS: dict[str, dict] = {
-    "openrouter/google/gemini-4-hydrogen": {
-        "timeout": 300,
-        "extra_body": {"reasoning": {"effort": "low"}},
-    },
+    "google/gemini-4-hydrogen": {"timeout": 300, "reasoning": {"effort": "low"}},
+    "anthropic/claude-sonnet-5.5": {"reasoning": {"effort": "medium"}},
+    "openai/gpt-6.2-sol": {"reasoning": {"effort": "medium"}},
 }
 
-_llm_cache: dict[str, GeneralLlm] = {}
+# Used only when a response carries no cost: $ per million tokens (input, output).
+FALLBACK_PRICES = {
+    "anthropic/claude-sonnet-5.5": (2.0, 10.0),
+    "openai/gpt-6.2-sol": (2.0, 10.0),
+    "google/gemini-4-hydrogen": (1.5, 7.5),
+    "anthropic/claude-haiku-5.5": (0.1, 0.5),
+    "sonar": (1.0, 1.0),
+}
 
+###############################################################################
+# BUDGET
+###############################################################################
+
+RUN_BUDGET_USD = float(os.environ.get("RUN_BUDGET_USD") or 5)
+QUESTION_BUDGET_USD = float(os.environ.get("QUESTION_BUDGET_USD") or 1.5)
+
+
+class BudgetExceeded(RuntimeError):
+    pass
+
+
+@dataclass
+class CostTracker:
+    label: str
+    limit: float
+    spent: float = 0.0
+    calls: int = 0
+    by_step: dict[str, float] = field(default_factory=dict)
+
+    def add(self, step: str, amount: float) -> None:
+        self.spent += amount
+        self.calls += 1
+        self.by_step[step] = self.by_step.get(step, 0.0) + amount
+
+    def check(self) -> None:
+        if self.spent >= self.limit:
+            raise BudgetExceeded(
+                f"{self.label} spent ${self.spent:.2f}, over its ${self.limit:.2f} cap"
+            )
+
+
+RUN_COSTS = CostTracker("this run", RUN_BUDGET_USD)
+_question_costs: contextvars.ContextVar[CostTracker | None] = contextvars.ContextVar(
+    "question_costs", default=None
+)
+
+
+def start_question_budget(label: str) -> CostTracker:
+    """Track one question's spending. Call inside the task that forecasts it."""
+    tracker = CostTracker(label, QUESTION_BUDGET_USD)
+    _question_costs.set(tracker)
+    return tracker
+
+
+def current_question_costs() -> CostTracker | None:
+    return _question_costs.get()
+
+
+def check_budget() -> None:
+    RUN_COSTS.check()
+    q = _question_costs.get()
+    if q is not None:
+        q.check()
+
+
+def record_cost(step: str, amount: float) -> None:
+    RUN_COSTS.add(step, amount)
+    q = _question_costs.get()
+    if q is not None:
+        q.add(step, amount)
+
+
+###############################################################################
+# CLIENTS
+###############################################################################
 
 def require_openrouter_key() -> str:
     key = os.environ.get("OPENROUTER_API_KEY", "").strip()
@@ -56,62 +135,151 @@ def require_openrouter_key() -> str:
     return key
 
 
-def get_cached_llm(
-    model_id: str,
-    temperature: float = 0.3,
-    timeout: int = 180,
-    max_tokens: int = MAX_TOKENS_FORECAST,
-    allowed_tries: int = 2,
-) -> GeneralLlm:
-    require_openrouter_key()
-    settings = dict(MODEL_SETTINGS.get(model_id, {}))
-    timeout = max(timeout, settings.pop("timeout", timeout))
-    cache_key = f"{model_id}|{temperature}|{timeout}|{max_tokens}|{allowed_tries}"
-    llm = _llm_cache.get(cache_key)
-    if llm is None:
-        llm = GeneralLlm(
-            model=model_id,
-            temperature=temperature,
-            timeout=timeout,
-            allowed_tries=allowed_tries,
-            max_tokens=max_tokens,
-            **settings,
+_client = None
+
+
+def _openrouter():
+    global _client
+    if _client is None:
+        from openai import AsyncOpenAI
+
+        _client = AsyncOpenAI(
+            base_url="https://openrouter.ai/api/v1",
+            api_key=require_openrouter_key(),
+            max_retries=1,
         )
-        _llm_cache[cache_key] = llm
-    return llm
+    return _client
 
 
-def get_researcher_llm() -> GeneralLlm:
-    return get_cached_llm(
-        RESEARCH_MODEL,
-        temperature=0.2,
-        timeout=120,
-        max_tokens=MAX_TOKENS_RESEARCH,
-    )
+def get_cached_llm(model_id: str, temperature: float = 0.3) -> GeneralLlm:
+    """A forecasting-tools LLM, only for ForecastBot internals that insist on one."""
+    return GeneralLlm(model=f"openrouter/{model_id}", temperature=temperature, timeout=180)
 
 
-def get_parser_llm() -> GeneralLlm:
-    return get_cached_llm(
-        PARSER_MODEL,
-        temperature=0.1,
-        timeout=120,
-        max_tokens=MAX_TOKENS_FORECAST,
-    )
+###############################################################################
+# CALLS
+###############################################################################
+
+@dataclass
+class LlmResult:
+    text: str
+    model: str
+    cost: float
 
 
-def get_default_forecast_llm() -> GeneralLlm:
-    return get_cached_llm(ENSEMBLE_MODELS["Claude-Sonnet"])
+def _cost_from_response(model: str, usage) -> float:
+    if usage is None:
+        return 0.0
+    extra = getattr(usage, "model_extra", None) or {}
+    cost = extra.get("cost")
+    if isinstance(cost, (int, float)):
+        return float(cost)
+    price_in, price_out = FALLBACK_PRICES.get(model, (2.0, 10.0))
+    return (
+        (getattr(usage, "prompt_tokens", 0) or 0) * price_in
+        + (getattr(usage, "completion_tokens", 0) or 0) * price_out
+    ) / 1e6
 
 
-async def call_model(
-    model_id: str,
-    prompt: str,
+def build_messages(model: str, shared: str, task: str, system: str | None = None) -> list[dict]:
+    """Shared context first (cacheable), then the task-specific instructions."""
+    content: list[dict] = []
+    if shared:
+        shared_part: dict = {"type": "text", "text": shared}
+        if model.startswith("anthropic/") and len(shared) > 4000:
+            shared_part["cache_control"] = {"type": "ephemeral"}
+        content.append(shared_part)
+    content.append({"type": "text", "text": task})
+    messages: list[dict] = []
+    if system:
+        messages.append({"role": "system", "content": system})
+    messages.append({"role": "user", "content": content})
+    return messages
+
+
+async def chat(
+    model: str,
+    task: str,
+    *,
+    shared: str = "",
+    step: str,
+    system: str | None = None,
+    max_tokens: int = 4000,
     temperature: float = 0.3,
-    max_tokens: int = MAX_TOKENS_FORECAST,
-) -> str:
-    try:
-        llm = get_cached_llm(model_id, temperature=temperature, max_tokens=max_tokens)
-        return await llm.invoke(prompt)
-    except Exception as e:
-        logger.warning(f"Model {model_id} failed: {e}")
-        return ""
+    attempts: int = 2,
+) -> LlmResult:
+    """One OpenRouter call. Raises BudgetExceeded; returns empty text if the model fails."""
+    settings = MODEL_SETTINGS.get(model, {})
+    timeout = settings.get("timeout", 180)
+    extra_body: dict = {"usage": {"include": True}}
+    if "reasoning" in settings:
+        extra_body["reasoning"] = settings["reasoning"]
+    messages = build_messages(model, shared, task, system)
+
+    for attempt in range(attempts):
+        check_budget()
+        try:
+            resp = await asyncio.wait_for(
+                _openrouter().chat.completions.create(
+                    model=model,
+                    messages=messages,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    extra_body=extra_body,
+                ),
+                timeout=timeout,
+            )
+        except Exception as e:
+            logger.warning(f"{step}: {model} failed (attempt {attempt + 1}): {e}")
+            await asyncio.sleep(2 * (attempt + 1))
+            continue
+        cost = _cost_from_response(model, resp.usage)
+        record_cost(step, cost)
+        text = (resp.choices[0].message.content or "") if resp.choices else ""
+        if text.strip():
+            return LlmResult(text=text, model=model, cost=cost)
+        logger.warning(f"{step}: {model} returned no text (attempt {attempt + 1})")
+    return LlmResult(text="", model=model, cost=0.0)
+
+
+###############################################################################
+# JSON FROM MODEL OUTPUT
+###############################################################################
+
+_FENCE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
+
+
+def extract_json(text: str) -> dict | None:
+    """The last JSON object in a reply: a ```json block if there is one, else the outer braces."""
+    if not text:
+        return None
+    candidates = _FENCE.findall(text)
+    start, end = text.find("{"), text.rfind("}")
+    if start != -1 and end > start:
+        candidates.insert(0, text[start : end + 1])
+    for raw in reversed(candidates):
+        for attempt in (raw, re.sub(r",\s*([}\]])", r"\1", raw)):  # tolerate trailing commas
+            try:
+                value = json.loads(attempt)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(value, dict):
+                return value
+    return None
+
+
+async def chat_json(
+    model: str, task: str, *, shared: str = "", step: str, **kwargs
+) -> tuple[dict | None, LlmResult]:
+    """Call a model and parse a JSON object from its reply; ask once more if parsing fails."""
+    result = await chat(model, task, shared=shared, step=step, **kwargs)
+    data = extract_json(result.text)
+    if data is None and result.text.strip():
+        retry_task = (
+            task
+            + "\n\nYour previous reply could not be parsed as JSON. Reply again with only "
+            "one valid JSON object in a ```json block."
+        )
+        result = await chat(model, retry_task, shared=shared, step=f"{step} (retry)", **kwargs)
+        data = extract_json(result.text)
+    return data, result

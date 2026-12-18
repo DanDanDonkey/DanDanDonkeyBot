@@ -15,7 +15,7 @@ concurrency:
 jobs:
   forecast_job:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 45
     steps:
       - name: Check out repository
         uses: actions/checkout@v6
@@ -50,26 +50,38 @@ jobs:
             echo "OPENROUTER_API_KEY is empty"
             exit 1
           fi
-      - name: Restore Brier tracker
+      - name: Restore bot memory
+        # Forecast log, saved maps, postmortems and lessons from earlier runs.
+        # Falls back to the older brier-tracker artifact the first time.
         id: restore
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p reports
-          ID=$(gh api "repos/${{ github.repository }}/actions/artifacts?name=brier-tracker&per_page=1" --jq '.artifacts[0].id // empty')
-          if [ -n "$ID" ]; then
-            gh api "repos/${{ github.repository }}/actions/artifacts/${ID}/zip" > /tmp/brier-tracker.zip
-            unzip -o /tmp/brier-tracker.zip -d reports
-          fi
-      - name: Run calibration unit tests
-        run: poetry run python -m unittest test_calibration.py
+          for NAME in bot-memory brier-tracker; do
+            ID=$(gh api "repos/${{ github.repository }}/actions/artifacts?name=${NAME}&per_page=1" --jq '.artifacts[0].id // empty')
+            if [ -n "$ID" ]; then
+              gh api "repos/${{ github.repository }}/actions/artifacts/${ID}/zip" > /tmp/memory.zip
+              unzip -o /tmp/memory.zip -d reports
+              break
+            fi
+          done
+      - name: Run unit tests
+        run: poetry run python -m unittest discover -s tests -t . -v
       - name: Run bot
         run: |
           poetry run python main.py --mode test_questions
         env:
           METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          PERPLEXITY_API_KEY: ${{ secrets.PERPLEXITY_API_KEY }}
+          ASKNEWS_CLIENT_ID: ${{ secrets.ASKNEWS_CLIENT_ID }}
+          ASKNEWS_SECRET: ${{ secrets.ASKNEWS_SECRET }}
+          ASKNEWS_CLIENT_SECRET: ${{ secrets.ASKNEWS_CLIENT_SECRET }}
+          ASKNEWS_API_KEY: ${{ secrets.ASKNEWS_API_KEY }}
+          # Test mode forecasts one question of each type (about $1.60 at plan D prices).
+          RUN_BUDGET_USD: "3"
       - name: Upload reports
         if: always()
         uses: actions/upload-artifact@v5

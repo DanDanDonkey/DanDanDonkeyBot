@@ -1,176 +1,169 @@
+"""Research: AskNews (news) and Perplexity (web search with citations), then a brief.
+
+Both sources run in parallel. The helper model turns their output into one brief with
+numbered sources [S1], [S2], ... that the map's evidence fields can cite. The brief
+gives facts and dates only, never a probability.
+"""
+from __future__ import annotations
+
 import asyncio
 import logging
-import threading
-import time
-from typing import Optional
+import os
+from datetime import datetime
 
-import requests
-from forecasting_tools import GeneralLlm, MetaculusQuestion, clean_indents
+from forecasting_tools import MetaculusQuestion, clean_indents
 
 import run_health
 from llm_calls import (
-    _EXTERNAL_DATA_CAP,
-    _GDELT_CAP,
-    _SONAR_CAP,
-    get_researcher_llm,
+    FALLBACK_PRICES,
+    HELPER_MODEL,
+    PERPLEXITY_MODEL,
+    chat,
+    check_budget,
+    record_cost,
 )
 
 logger = logging.getLogger(__name__)
 
-_GDELT_MIN_INTERVAL = 5.2
-_gdelt_lock = threading.Lock()
-_gdelt_last_call = 0.0
+_ASKNEWS_CAP = 12_000
+_PERPLEXITY_CAP = 8_000
+# The AskNews free tier allows about one call every 10 seconds, and each search makes
+# two calls, so questions take turns.
+_asknews_lock = asyncio.Lock()
 
-_RESEARCH_PROMPT = """
-You are a research assistant to a superforecaster. You have no live web access, so rely on
-what you know and say clearly when your knowledge may be out of date. Write a concise research
-brief covering BOTH the outside view and inside view.
 
-## Question
-{question_text}
+def _asknews_env() -> bool:
+    """Accept either secret name; forecasting-tools reads ASKNEWS_SECRET."""
+    if not os.environ.get("ASKNEWS_SECRET") and os.environ.get("ASKNEWS_CLIENT_SECRET"):
+        os.environ["ASKNEWS_SECRET"] = os.environ["ASKNEWS_CLIENT_SECRET"]
+    has_oauth = os.environ.get("ASKNEWS_CLIENT_ID") and os.environ.get("ASKNEWS_SECRET")
+    return bool(has_oauth or os.environ.get("ASKNEWS_API_KEY"))
 
-## Resolution Criteria
-{resolution_criteria}
 
-{fine_print}
+async def fetch_asknews(question: MetaculusQuestion) -> str:
+    if not _asknews_env():
+        logger.warning("AskNews keys not set; skipping AskNews")
+        return ""
+    from forecasting_tools import AskNewsSearcher
 
-## Your Task
-Produce a brief with EXACTLY these sections:
+    try:
+        async with _asknews_lock:
+            text = await AskNewsSearcher().get_formatted_news_async(question.question_text)
+        return text[:_ASKNEWS_CAP]
+    except Exception as e:
+        logger.warning(f"AskNews failed: {e}")
+        return ""
 
-### OUTSIDE VIEW (Base rates & reference classes)
-- Historical base rate for events like this
-- Reference class this question belongs to
-- Analogous past situations
 
-### INSIDE VIEW (Specific current evidence)
-- Recent developments affecting this question
-- Key causal factors driving the outcome
-- Upcoming events or deadlines that matter
+_PERPLEXITY_PROMPT = """
+I am forecasting this question and need the facts, not a forecast.
 
-### KEY UNCERTAINTIES
-- 2-3 biggest unknowns that could swing the outcome
-- Where outside view and inside view disagree
+Question: {question}
+Resolution criteria: {criteria}
+Today: {today}
 
-### SYNTHESIS
-- Brief overall assessment integrating both views
-- Do NOT give a probability
+Find:
+1. The most recent developments, with dates.
+2. Hard numbers and their current values (polls, prices, counts, deadlines).
+3. Similar past cases and how they turned out (base rates).
+4. Scheduled events before the resolution date that could decide it.
 
-Be concise. Name sources where you know them.
+Give dates for everything. Do not give a probability.
 """
 
 
-def extract_community_float(question: MetaculusQuestion) -> Optional[float]:
-    # forecasting-tools names this field community_prediction_at_access_time.
-    # It is None when Metaculus hides the community forecast (e.g. bot-only tournaments).
-    cp = getattr(question, "community_prediction_at_access_time", None)
-    return float(cp) if isinstance(cp, (int, float)) else None
-
-
-def fetch_metaculus_community(question: MetaculusQuestion) -> str:
-    cp = extract_community_float(question)
-    if cp is not None:
-        return f"**Metaculus Community Prediction:** {cp * 100:.1f}%"
-    return ""
-
-
-def fetch_gdelt_articles(query_text: str, max_articles: int = 8) -> str:
-    global _gdelt_last_call
-    try:
-        clean_query = query_text[:80].replace('"', "").replace("'", "")
-        params = {
-            "query": clean_query,
-            "mode": "ArtList",
-            "maxrecords": str(max_articles),
-            "format": "json",
-            "sort": "DateDesc",
-        }
-        resp = None
-        with _gdelt_lock:
-            wait = _GDELT_MIN_INTERVAL - (time.monotonic() - _gdelt_last_call)
-            if wait > 0:
-                time.sleep(wait)
-            for attempt in range(2):
-                resp = requests.get(
-                    "https://api.gdeltproject.org/api/v2/doc/doc",
-                    params=params,
-                    timeout=15,
-                )
-                _gdelt_last_call = time.monotonic()
-                if resp.status_code != 429:
-                    break
-                logger.warning("GDELT rate-limited; retrying after 5s")
-                time.sleep(_GDELT_MIN_INTERVAL)
-        if resp is None or resp.status_code != 200:
-            if resp is not None:
-                logger.warning(f"GDELT HTTP {resp.status_code}")
-            return ""
-        content_type = resp.headers.get("Content-Type", "")
-        if "json" not in content_type and "javascript" not in content_type:
-            return ""
-        articles = resp.json().get("articles", [])
-        if not articles:
-            return ""
-        lines = []
-        for article in articles[:max_articles]:
-            title = article.get("title", "No title")
-            source = article.get("domain", "Unknown")
-            date = article.get("seendate", "Unknown")[:10]
-            lines.append(f"  - {title} ({source}, {date})")
-        return "**Recent News (GDELT):**\n" + "\n".join(lines)
-    except Exception as e:
-        logger.warning(f"GDELT fetch failed: {e}")
+async def fetch_perplexity(question: MetaculusQuestion) -> str:
+    key = os.environ.get("PERPLEXITY_API_KEY", "").strip()
+    if not key:
+        logger.warning("PERPLEXITY_API_KEY not set; skipping Perplexity")
         return ""
+    from openai import AsyncOpenAI
 
-
-async def fetch_web_research(question: MetaculusQuestion, researcher_llm: GeneralLlm) -> str:
-    prompt = clean_indents(
-        _RESEARCH_PROMPT.format(
-            question_text=question.question_text,
-            resolution_criteria=question.resolution_criteria or "",
-            fine_print=question.fine_print or "",
+    prompt = _PERPLEXITY_PROMPT.format(
+        question=question.question_text,
+        criteria=question.resolution_criteria or "",
+        today=datetime.now().strftime("%Y-%m-%d"),
+    )
+    check_budget()
+    try:
+        client = AsyncOpenAI(base_url="https://api.perplexity.ai", api_key=key, max_retries=1)
+        resp = await asyncio.wait_for(
+            client.chat.completions.create(
+                model=PERPLEXITY_MODEL,
+                messages=[{"role": "user", "content": prompt}],
+                max_tokens=2000,
+            ),
+            timeout=120,
         )
-    )
-    try:
-        result = await researcher_llm.invoke(prompt)
-        return f"**Background (model knowledge, no live web search):**\n{result}" if result else ""
     except Exception as e:
-        logger.warning(f"Web research fetch failed: {e}")
+        logger.warning(f"Perplexity failed: {e}")
         return ""
 
+    usage = resp.usage
+    extra = (getattr(usage, "model_extra", None) or {}) if usage else {}
+    cost_info = extra.get("cost")
+    if isinstance(cost_info, dict) and isinstance(cost_info.get("total_cost"), (int, float)):
+        cost = float(cost_info["total_cost"])
+    else:
+        price_in, price_out = FALLBACK_PRICES["sonar"]
+        tokens_in = getattr(usage, "prompt_tokens", 0) or 0
+        tokens_out = getattr(usage, "completion_tokens", 0) or 0
+        cost = (tokens_in * price_in + tokens_out * price_out) / 1e6 + 0.008  # + request fee
+    record_cost("research: perplexity", cost)
 
-async def run_research(
-    question: MetaculusQuestion,
-    researcher_llm: GeneralLlm | None = None,
-) -> str:
-    researcher = researcher_llm or get_researcher_llm()
+    text = resp.choices[0].message.content or ""
+    extra_resp = getattr(resp, "model_extra", None) or {}
+    citations = extra_resp.get("citations") or [
+        r.get("url") for r in (extra_resp.get("search_results") or []) if isinstance(r, dict)
+    ]
+    if citations:
+        text += "\n\nCitations:\n" + "\n".join(f"[{i}] {url}" for i, url in enumerate(citations, 1))
+    return text[:_PERPLEXITY_CAP]
 
-    gdelt_raw, web_raw = await asyncio.gather(
-        asyncio.to_thread(fetch_gdelt_articles, question.question_text),
-        fetch_web_research(question, researcher),
-        return_exceptions=True,
-    )
 
-    if isinstance(gdelt_raw, Exception):
-        logger.warning(f"GDELT task failed: {gdelt_raw}")
-        gdelt_raw = ""
-    if isinstance(web_raw, Exception):
-        logger.warning(f"Web research task failed: {web_raw}")
-        web_raw = ""
+_BRIEF_TASK = """
+Write a research brief for a forecaster from the material above.
 
-    gdelt_data = (gdelt_raw or "")[:_GDELT_CAP]
-    web_data = (web_raw or "")[:_SONAR_CAP]
-    community = fetch_metaculus_community(question)
+Rules:
+- Facts only, each with its date. No probabilities or predictions.
+- Number every source you use as [S1], [S2], ... and list them at the end with title,
+  outlet or site, date and URL.
+- Put the most decision-relevant facts first.
+- Note where sources disagree or where information looks stale.
 
-    parts = [part for part in (community, gdelt_data, web_data) if part]
-    brief = "\n\n".join(parts) if parts else "(No research retrieved.)"
-    if len(brief) > _EXTERNAL_DATA_CAP:
-        brief = brief[:_EXTERNAL_DATA_CAP] + "\n[...truncated for length]"
+Sections:
+### Latest developments
+### Key numbers
+### Past cases and base rates
+### Upcoming events before resolution
+### Sources
+"""
 
-    logger.info(
-        f"Research for {question.page_url}: {len(brief)} chars "
-        f"(gdelt={bool(gdelt_data)}, web={bool(web_data)}, community={bool(community)})"
+
+async def run_research(question: MetaculusQuestion) -> str:
+    asknews, perplexity = await asyncio.gather(
+        fetch_asknews(question), fetch_perplexity(question)
     )
     run_health.record_research(
-        question.page_url, brief=bool(web_data), gdelt=bool(gdelt_data)
+        question.page_url, asknews=bool(asknews), perplexity=bool(perplexity)
     )
-    return brief
+    if not asknews and not perplexity:
+        return "(No research retrieved: AskNews and Perplexity both returned nothing.)"
+
+    material = clean_indents(
+        f"""
+        ## Question
+        {question.question_text}
+
+        ## Resolution criteria
+        {question.resolution_criteria or ""}
+
+        Today: {datetime.now().strftime("%Y-%m-%d")}
+        """
+    )
+    material += f"\n\n## AskNews articles\n{asknews or '(none)'}\n\n## Perplexity search\n{perplexity or '(none)'}\n"
+    result = await chat(HELPER_MODEL, _BRIEF_TASK, shared=material, step="research: brief", max_tokens=2500)
+    if result.text.strip():
+        return result.text
+    # If the helper fails, hand over the raw material rather than nothing.
+    return material[:12_000]
