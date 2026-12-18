@@ -217,6 +217,23 @@ class ReferenceClassTest(unittest.TestCase):
         self.assertIn("routes disagree", warnings)
         self.assertEqual(gmap.judgment_nodes(m)[0]["id"], "civs")
 
+    def test_routes_built_from_the_same_evidence_are_flagged(self):
+        m = {
+            "nodes": [
+                {"id": "rate", "kind": "input", "dist": {"type": "lognormal", "p5": 0.02, "p95": 0.06},
+                 "past_cases": ["Andrew 1992", "Michael 2018"]},
+                {"id": "adj", "kind": "input", "dist": {"type": "lognormal", "p5": 0.8, "p95": 1.2}},
+                {"id": "p_a", "label": "P(A)", "kind": "formula", "formula": "1 - exp(-rate)"},
+                {"id": "p_b", "label": "P(B)", "kind": "formula", "formula": "1 - exp(-rate * adj)"},
+                {"id": "p_yes", "label": "P(yes)", "kind": "formula", "formula": "(p_a + p_b) / 2"},
+            ],
+            "routes": ["p_a", "p_b"],
+            "output": "p_yes",
+        }
+        self.assertEqual(gmap.shared_route_evidence(m)[0], ["rate"])
+        sim = gmap.simulate(m, "binary")
+        self.assertIn("same evidence counted twice", " ".join(gmap.sanity_warnings(m, sim, "binary")))
+
     def test_worked_example_is_a_valid_map(self):
         import examples
         sim = gmap.simulate(examples.EXAMPLE_MAP, "binary")

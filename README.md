@@ -59,9 +59,14 @@ US at Category 5 in 2027?" It has 23 nodes, 5 of them judgments:
   each: landfalls, seasons, rate. `pick()` draws one era per sample; a `mean()` node beside it
   shows how much narrower an average would look.
 - **Route A (past cases)**: the picked rate, widened for small samples, gives 4.5%.
-- **Route B (mechanism)**: Atlantic Category 5s per season times the share that reach the US at
-  Category 5, adjusted for the warming trend and the unknown ENSO state, gives 5.5%.
-- **Result**: the gap between routes (1 point, so they agree) and a weighted answer of 5.0%.
+- **Route B (mechanism)**: a different set of storms. Of the 11 Category 5s since 2000 that went
+  on to hit the US at any strength, only Michael was still Category 5 at landfall. That rate,
+  adjusted for the warming trend and the unknown ENSO state, also gives 4.5%.
+- **Result**: the gap between routes and a weighted answer of 4.5%.
+
+Two routes only confirm each other if they rest on different evidence. The engine flags routes
+that share inputs or past cases (`shared_route_evidence`), and the critics are asked to look for
+it.
 
 The layout copies the public Guesstimate models, the Syrian refugee returns model in particular:
 sections run down the left, past cases are columns, and the two routes sit side by side.

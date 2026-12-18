@@ -39,6 +39,8 @@ DEBATE_MODELS = {
 }
 # Routine reading and formatting: research brief, Wikipedia cases, calibration checks.
 HELPER_MODEL = "anthropic/claude-haiku-5.5"
+# First try at fixing a map that failed validation (usually one bad formula or id).
+REPAIR_MODEL = HELPER_MODEL
 # Perplexity is called with its own key (the OpenRouter key can't reach it).
 PERPLEXITY_MODEL = "sonar"
 

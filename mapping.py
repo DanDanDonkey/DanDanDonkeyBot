@@ -47,6 +47,7 @@ from llm_calls import (
     DEBATE_MODELS,
     HELPER_MODEL,
     MAP_MODEL,
+    REPAIR_MODEL,
     chat_json,
     current_question_costs,
 )
@@ -211,7 +212,10 @@ How to build it:
 2. Where you can, estimate the answer by two routes in the same map: one from the past
    cases, one from the mechanism (the chain of events or quantities that decides the
    question under the resolution criteria). Name both in "routes", add a gap node, and
-   combine them in a result node.
+   combine them in a result node. The routes must rest on different evidence: if both
+   count the same events, their agreement proves nothing. Build each from its own
+   evidence and never nudge one toward the other. If you cannot find independent
+   evidence for a second route, use one route and leave "routes" out.
 3. Put detail where the forecast is uncertain. Split a judgment into parts when the parts
    have their own data or are easier to estimate than the whole. Do not add nodes that
    would not change the answer.
@@ -243,7 +247,18 @@ The map was:
 {map_json}
 ```
 
-Fix the problem and reply with the corrected full map as one JSON object in a ```json block.
+Fix that problem and nothing else. Do not change any node the error does not involve.
+Reply with the CHANGES only, as JSON:
+```json
+{{"changes": {{"nodes": [ ...each node you change or add, written in full... ],
+               "remove": [], "correlations": null, "routes": null, "output": null}}}}
+```
+Leave "correlations", "routes" and "output" (or "outputs") null unless the error is in them.
+"""
+
+_RESEND_TASK = """
+Your reply did not contain a map JSON object. Reply with the full map for this question
+as one JSON object in a ```json block, following the map format above.
 """
 
 _CRITIQUE_TASK = """
@@ -254,7 +269,8 @@ question. Do not argue about the numbers yet; that comes later.
 
 Look for:
 - missing paths: ways the question could resolve that the map ignores
-- double counting: the same evidence or event entering twice
+- double counting: the same evidence or event entering twice, including two "routes"
+  that rest on the same past cases or inputs and so cannot confirm each other
 - conditionals written as plain probabilities (a P(B) that should be P(B | A))
 - assumptions that should move together but are treated as independent
 - formulas that do not match how the resolution criteria work
@@ -340,13 +356,27 @@ def _map_from_reply(base: dict):
     return extract
 
 
+def _repaired(broken: dict | None, reply: dict | None) -> dict | None:
+    """A repair reply as a map: changes applied to the broken map, or a full map."""
+    if not isinstance(reply, dict):
+        return None
+    if isinstance(reply.get("changes"), dict) and broken is not None:
+        return apply_changes(broken, reply["changes"])
+    if isinstance(reply.get("map"), dict):
+        return reply["map"]
+    return reply if "nodes" in reply else None
+
+
 async def _valid_map_from(
     model: str, task: str, shared: str, spec: QuestionSpec, step: str, extract=None
 ) -> tuple[dict | None, gmap.SimResult | None, dict | None]:
     """Ask for a map, then validate by simulating; send errors back for repair.
 
     extract turns the reply into a map; by default the reply is the map itself.
-    Repairs always ask for the full map.
+    Repairs ask for the changed nodes only. The first repair goes to the cheap
+    REPAIR_MODEL, since most errors are a typo in one formula; if its fix fails too,
+    the second goes back to the model that built the map. A reply with no map at all
+    is re-requested from the model that built it.
     """
     data, _ = await chat_json(model, task, shared=shared, step=step, max_tokens=MAP_TOKENS)
     try:
@@ -365,8 +395,14 @@ async def _valid_map_from(
         if attempt == MAX_REPAIRS:
             break
         logger.info(f"{step}: map invalid ({error}); asking for a repair")
-        repair = _REPAIR_TASK.format(error=error, map_json=json.dumps(candidate, indent=1) if candidate else "(none)")
-        candidate, _ = await chat_json(model, repair, shared=shared, step=f"{step} repair", max_tokens=MAP_TOKENS)
+        if not isinstance(candidate, dict):
+            reply, _ = await chat_json(model, _RESEND_TASK, shared=shared, step=f"{step} resend", max_tokens=MAP_TOKENS)
+            candidate = _repaired(None, reply)
+            continue
+        fixer = REPAIR_MODEL if attempt == 0 else model
+        task = _REPAIR_TASK.format(error=error, map_json=json.dumps(candidate, separators=(",", ":")))
+        reply, _ = await chat_json(fixer, task, shared=shared, step=f"{step} repair", max_tokens=4000)
+        candidate = _repaired(candidate, reply)
     logger.warning(f"{step}: no valid map after {MAX_REPAIRS} repairs")
     return None, None, data
 

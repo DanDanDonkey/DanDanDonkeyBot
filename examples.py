@@ -6,8 +6,9 @@ show every habit we want, in the layout of the best public Guesstimate models:
 - past cases sit inside the map as data nodes, one column per case (here, per era), and
   are combined with pick(), so the spread between them reaches the forecast. The mean()
   node next to it shows how much narrower an average would look.
-- two routes estimate the same probability (past cases, and the mechanism that produces
-  the event), with a gap node and a weighted result
+- two routes estimate the same probability from different evidence (the landfall record,
+  and the storms that approached the US and how many held their strength), with a gap
+  node and a weighted result
 - judgment nodes say which data they lean on and why they move away from it
 - small samples get an honest noise term instead of a falsely precise rate
 
@@ -78,34 +79,42 @@ EXAMPLE_MAP: dict = {
          "section": "Route A: past cases",
          "assumption": "landfalls arrive independently through the season (Poisson), so "
                        "P(at least one) = 1 - exp(-rate)"},
-        # Route B: the mechanism that produces a landfall
-        {"id": "atl_cat5_2000", "label": "Atlantic Cat 5 hurricanes, 2000-2025", "kind": "input",
-         "role": "data", "dist": {"type": "lognormal", "p5": 19, "p95": 21}, "unit": "count",
+        # Route B: a different set of storms. Of the Cat 5s that went on to hit the US
+        # at any strength, how many were still Cat 5 when they came ashore?
+        {"id": "cat5_hit_us_2000", "label": "Atlantic Cat 5s that later hit the US at any strength, 2000-2025",
+         "kind": "input", "role": "data", "dist": {"type": "lognormal", "p5": 10, "p95": 12}, "unit": "count",
          "section": "Route B: mechanism",
-         "source": "[S3] list of Category 5 Atlantic hurricanes; the range covers storms "
-                   "still under post-season review"},
+         "source": "[S3] Isabel 2003, Ivan 2004, Katrina 2005, Rita 2005, Wilma 2005, Matthew 2016, "
+                   "Irma 2017, Michael 2018, Dorian 2019, Beryl 2024, Milton 2024; the range allows "
+                   "for borderline cases"},
         {"id": "seasons_2000", "label": "Seasons, 2000-2025", "kind": "input",
          "role": "data", "dist": {"type": "point", "value": 26}, "unit": "years",
          "section": "Route B: mechanism", "source": "count of seasons"},
-        {"id": "cat5_per_season", "label": "Atlantic Cat 5s per season (recent era)", "kind": "formula",
-         "formula": "atl_cat5_2000 / seasons_2000", "unit": "per year",
+        {"id": "approach_rate", "label": "US-bound Cat 5s per season", "kind": "formula",
+         "formula": "cat5_hit_us_2000 / seasons_2000", "unit": "per year",
          "section": "Route B: mechanism",
-         "assumption": "the satellite era counts every Cat 5, including those that stay at sea"},
-        {"id": "landfall_share", "label": "Share of Cat 5s that hit the US at Cat 5", "kind": "input",
-         "role": "judgment", "dist": {"type": "probability", "p5": 0.04, "p95": 0.12},
+         "assumption": "the satellite era sees every Cat 5, so this count is complete"},
+        {"id": "hold_share", "label": "Share still Cat 5 at US landfall", "kind": "input",
+         "role": "judgment", "dist": {"type": "probability", "p5": 0.03, "p95": 0.25},
          "unit": "probability", "section": "Route B: mechanism",
-         "assumption": "Between 4% and 12% of Atlantic Cat 5s reach the US coast still at Cat 5",
-         "evidence": "4 of about 45 Atlantic Cat 5s since 1924 did (9%), but only 1 of about 20 "
-                     "since 2000 (5%). Before satellites, Cat 5s that stayed at sea were missed, "
-                     "which inflates the older share, so the range leans low [S3]",
-         "past_cases": ["Labor Day 1935", "Camille 1969", "Andrew 1992", "Michael 2018"]},
+         "assumption": "Most Cat 5s weaken before reaching the US coast; roughly 1 in 10 holds on",
+         "evidence": "Only Michael 2018 of the 11 held Category 5 to landfall; Katrina, Rita, Wilma "
+                     "and Milton all came ashore at Category 3 [S3]. One of eleven is a small "
+                     "sample, so the range is wide",
+         "past_cases": ["Katrina 2005", "Rita 2005", "Wilma 2005", "Michael 2018", "Milton 2024"]},
+        {"id": "p_chain", "label": "P(at least one landfall) from the mechanism", "kind": "formula",
+         "formula": "1 - exp(-approach_rate * trend_mult * enso_mult * hold_share)",
+         "unit": "probability", "section": "Route B: mechanism",
+         "assumption": "expected Cat 5 landfalls = US-bound Cat 5s x share that hold Cat 5; "
+                       "Poisson arrivals"},
         # Adjustments for the season being forecast
         {"id": "trend_mult", "label": "Cat 5 frequency trend vs the 2000-2025 average", "kind": "input",
          "role": "judgment", "dist": {"type": "lognormal", "p5": 0.8, "p95": 1.35}, "unit": "multiplier",
          "section": "Adjustments for 2027",
          "assumption": "Warmer seas make Cat 5 storms somewhat more frequent than the 2000-2025 average",
          "evidence": "Rapid intensification has become more common [S1]; 2024 and 2025 each "
-                     "produced several Cat 5s [S3]. Short records, so the range allows no trend",
+                     "produced several Cat 5s [S3]. Short records, so the range allows no trend. "
+                     "Applied to route B only: route A's eras already span the record",
          "past_cases": []},
         {"id": "enso_mult", "label": "Effect of the 2027 ENSO state", "kind": "input",
          "role": "judgment", "dist": {"type": "lognormal", "p5": 0.6, "p95": 1.4}, "unit": "multiplier",
@@ -114,11 +123,6 @@ EXAMPLE_MAP: dict = {
                        "state is unknown in December, so the range is wide and centred near 1",
          "evidence": "ENSO forecasts made before spring have little skill for the next autumn [S2]",
          "past_cases": []},
-        {"id": "p_chain", "label": "P(at least one landfall) from the mechanism", "kind": "formula",
-         "formula": "1 - exp(-cat5_per_season * trend_mult * enso_mult * landfall_share)",
-         "unit": "probability", "section": "Route B: mechanism",
-         "assumption": "expected Cat 5 landfalls = Cat 5s formed x share that land at Cat 5; "
-                       "Poisson arrivals"},
         # Result
         {"id": "route_gap", "label": "Route gap (mechanism minus past cases)", "kind": "formula",
          "formula": "p_chain - p_base", "unit": "points", "section": "Result",
@@ -126,10 +130,10 @@ EXAMPLE_MAP: dict = {
         {"id": "route_weight", "label": "Weight on the mechanism route", "kind": "input",
          "role": "judgment", "dist": {"type": "probability", "p5": 0.35, "p95": 0.75},
          "unit": "probability", "section": "Result",
-         "assumption": "The mechanism route uses the better-measured recent era, so it gets a "
-                       "bit more weight than the raw landfall record",
-         "evidence": "Route A rests on 4 storms over a century of uneven records; route B's "
-                     "Cat 5 count is complete since satellites",
+         "assumption": "The mechanism route rests on 11 well-observed storms and adjusts for "
+                       "2027; the landfall record rests on 4 storms over a century of uneven "
+                       "records. Lean slightly toward the mechanism",
+         "evidence": "Route B's storm count is complete since satellites; route A's early eras are not",
          "past_cases": []},
         {"id": "p_yes", "label": "P(US Cat 5 landfall in 2027)", "kind": "formula",
          "formula": "route_weight * p_chain + (1 - route_weight) * p_base",
@@ -150,13 +154,18 @@ Why it is built this way:
 - The past cases are data nodes in their own section, one column per era. pick() draws
   one era per sample, so if the eras disagreed, the forecast would show it. The mean()
   node is there only to show how much narrower an average looks.
-- Route A asks "what does the record say?"; Route B asks "how does a landfall happen?"
-  Both are in one map, and route_gap shows whether they agree. If they did not, the next
-  step would be to find which route is wrong, not to average them.
-- Every judgment node says which data it leans on and why it moves away from it
-  (landfall_share leans low because old records missed storms at sea).
-- A rate from 2 to 4 events is uncertain, so small_sample_noise widens it. Ranges this
-  honest are the point: a map built from narrow guesses looks precise and is wrong.
+- The two routes rest on DIFFERENT evidence. Route A counts the 4 storms that hit the US
+  at Category 5 over a century. Route B counts the 11 Category 5s since 2000 that went on
+  to hit the US at any strength, and asks how many held on. Only Michael appears in both.
+  That is what makes their agreement worth something: both land near 4.5%, and they
+  could easily have landed far apart. Two routes built from the same four landfalls
+  would agree automatically and prove nothing.
+- Each route was built from its own evidence. Neither was adjusted to match the other.
+  If they had disagreed, the next step would be to find which one is wrong, not to
+  average them. A second route with no evidence of its own is worse than one route.
+- Every judgment node says which data it leans on and why it moves away from it.
+- A rate from a handful of events is uncertain, so small_sample_noise and hold_share
+  have wide ranges. A map built from narrow guesses looks precise and is wrong.
 - Detail goes where it changes the answer. There is no node for, say, the number of
   named storms, because it would not move the forecast.
 """.strip()

@@ -101,10 +101,12 @@ class FakeModels:
     def __init__(self):
         self.calls: list[str] = []
         self.tasks: dict[str, str] = {}
+        self.models: dict[str, str] = {}
 
     def reply(self, model: str, task: str, shared: str, step: str) -> str:
         self.calls.append(step)
         self.tasks[step] = task
+        self.models[step] = model
         qtype = _qtype(shared)
         base = MAPS[qtype]
         first = gmap.input_nodes(base)[0]
@@ -240,6 +242,9 @@ class PipelineTest(unittest.TestCase):
         # The draft prompt carries the worked example.
         self.assertIn("Worked example", self.fake.tasks["map: draft"])
         self.assertIn("## Drill-down", self.fake.tasks["map: merge"])
+        # The first repair goes to the cheap model, asking for changes only.
+        self.assertEqual(self.fake.models["map: draft repair"], llm_calls.REPAIR_MODEL)
+        self.assertIn('"changes"', self.fake.tasks["map: draft repair"])
 
         binary = reports[0]
         self.assertGreater(binary.prediction, 0.01)

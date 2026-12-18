@@ -725,6 +725,42 @@ def route_values(m: dict, result: SimResult, question_type: str) -> dict[str, fl
     return {r: float(np.median(result.samples[r])) for r in routes}
 
 
+def ancestors(m: dict, node_id: str) -> set[str]:
+    """Every node that feeds node_id, directly or through formulas."""
+    by_id = {n["id"]: n for n in m["nodes"]}
+    seen: set[str] = set()
+    stack = [node_id]
+    while stack:
+        node = by_id.get(stack.pop())
+        if node and node.get("kind") == "formula":
+            for dep in formula_names(node["formula"]):
+                if dep not in seen:
+                    seen.add(dep)
+                    stack.append(dep)
+    return seen
+
+
+def shared_route_evidence(m: dict) -> tuple[list[str], list[str]]:
+    """Inputs and named past cases that feed both routes.
+
+    Two routes only confirm each other if they rest on different evidence. Constants
+    (point values such as the number of days left) don't count as shared evidence.
+    """
+    routes = m.get("routes")
+    if not routes:
+        return [], []
+    by_id = {n["id"]: n for n in m["nodes"]}
+    a, b = (ancestors(m, r) | {r} for r in routes)
+
+    def evidence(ids: set[str]) -> tuple[set[str], set[str]]:
+        inputs = {i for i in ids if by_id[i].get("kind") == "input" and by_id[i]["dist"].get("type") != "point"}
+        cases = {str(c).strip().lower() for i in ids for c in by_id[i].get("past_cases") or []}
+        return inputs, cases
+
+    (ia, ca), (ib, cb) = evidence(a), evidence(b)
+    return sorted(ia & ib), sorted(ca & cb)
+
+
 def sanity_warnings(m: dict, result: SimResult, question_type: str, route_gap: float = 0.15) -> list[str]:
     """Checks that need no model: impossible values and routes that disagree."""
     warnings = []
@@ -741,6 +777,18 @@ def sanity_warnings(m: dict, result: SimResult, question_type: str, route_gap: f
             warnings.append(f"{name} is a probability but takes values outside 0 to 1.")
     routes = m.get("routes")
     if routes:
+        shared_inputs, shared_cases = shared_route_evidence(m)
+        if shared_inputs or len(shared_cases) >= 2:
+            parts = []
+            if shared_inputs:
+                parts.append("inputs " + ", ".join(shared_inputs))
+            if shared_cases:
+                parts.append("past cases " + ", ".join(shared_cases))
+            warnings.append(
+                f"Both routes rest on the same {' and '.join(parts)}, so their agreement is partly "
+                "the same evidence counted twice. Rebuild one route from different evidence, or "
+                "say why the shared part is a plain fact both routes need."
+            )
         a, b = routes
         sa, sb = result.samples[a], result.samples[b]
         if question_type in ("binary", "multiple_choice"):
