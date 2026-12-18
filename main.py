@@ -12,6 +12,7 @@ dotenv.load_dotenv()
 
 from forecasting_tools import MetaculusClient
 
+import research
 import run_health
 from bot import RUN_LOG, DanDanDonkeyBot
 from llm_calls import (
@@ -171,6 +172,8 @@ if __name__ == "__main__":
     else:
         questions = _one_of_each_type(client)
         forecast_reports = asyncio.run(danbot.forecast_questions(questions, return_exceptions=True))
+        # GDELT only runs when both paid sources fail, so check it still answers.
+        run_health.record_gdelt_probe(asyncio.run(research.probe_gdelt()))
 
     ok = [r for r in forecast_reports if not isinstance(r, BaseException)]
     failed = [r for r in forecast_reports if isinstance(r, BaseException)]

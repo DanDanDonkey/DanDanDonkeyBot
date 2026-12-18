@@ -342,6 +342,102 @@ class PerplexityRouteTest(unittest.TestCase):
         self.assertIn("[1] https://example.org/a", text)
 
 
+class ResearchFallbackTest(unittest.TestCase):
+    def setUp(self):
+        run_health.reset()
+        self.q = BinaryQuestion(question_text="Will the Fed cut rates in March 2027?",
+                                page_url="https://www.metaculus.com/questions/2/", id_of_post=2, id_of_question=2)
+
+    @staticmethod
+    async def _empty(question):
+        return ""
+
+    def test_gdelt_used_only_when_paid_sources_fail_and_brief_gets_it(self):
+        from types import SimpleNamespace
+        seen = {}
+
+        async def fake_gdelt(question):
+            return "- 2027-01-05 | reuters.com | Fed signals pause | https://example.org/fed"
+
+        async def fake_chat(model, task, *, shared="", step, **kw):
+            seen["material"] = shared
+            return SimpleNamespace(text="brief")
+
+        with mock.patch.object(research, "fetch_asknews", self._empty), \
+             mock.patch.object(research, "fetch_perplexity", self._empty), \
+             mock.patch.object(research, "fetch_gdelt", fake_gdelt), \
+             mock.patch.object(research, "chat", fake_chat):
+            self.assertEqual(asyncio.run(research.run_research(self.q)), "brief")
+        self.assertIn("GDELT headlines", seen["material"])
+        self.assertTrue(any("GDELT headlines only" in p for p in run_health.problems()))
+
+    def test_no_source_at_all_skips_without_calling_a_model(self):
+        async def no_chat(*a, **kw):
+            raise AssertionError("a model was called with no research")
+
+        with mock.patch.object(research, "fetch_asknews", self._empty), \
+             mock.patch.object(research, "fetch_perplexity", self._empty), \
+             mock.patch.object(research, "fetch_gdelt", self._empty), \
+             mock.patch.object(research, "chat", no_chat):
+            with self.assertRaises(research.NoResearch):
+                asyncio.run(research.run_research(self.q))
+
+    def test_gdelt_not_called_when_perplexity_works(self):
+        async def perplexity(question):
+            return "facts"
+
+        async def gdelt(question):
+            raise AssertionError("GDELT should not run")
+
+        async def fake_chat(*a, **kw):
+            from types import SimpleNamespace
+            return SimpleNamespace(text="brief")
+
+        with mock.patch.object(research, "fetch_asknews", self._empty), \
+             mock.patch.object(research, "fetch_perplexity", perplexity), \
+             mock.patch.object(research, "fetch_gdelt", gdelt), \
+             mock.patch.object(research, "chat", fake_chat):
+            asyncio.run(research.run_research(self.q))
+
+    def test_gdelt_parsing_dedup_and_plain_text_errors(self):
+        from types import SimpleNamespace
+        replies = {
+            "Fed cut": json.dumps({"articles": [
+                {"url": "https://a.org/1", "title": "Fed holds rates", "seendate": "20270105T120000Z", "domain": "a.org"},
+                {"url": "https://a.org/2", "title": "Markets price March cut", "seendate": "20270110T090000Z", "domain": "a.org"}]}),
+            "Fed": "Please limit requests to one every 5 seconds",
+        }
+
+        class FakeClient:
+            def __init__(self, **kw):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *a):
+                return False
+
+            async def get(self, url, params):
+                return SimpleNamespace(text=replies[params["query"].replace(" sourcelang:english", "")])
+
+        async def queries(question):
+            return ["Fed cut", "Fed"]
+
+        with mock.patch.object(research, "_GDELT_GAP_S", 0), \
+             mock.patch.object(research, "_gdelt_queries", queries), \
+             mock.patch.object(research.httpx, "AsyncClient", FakeClient):
+            text = asyncio.run(research.fetch_gdelt(self.q))
+        lines = [l for l in text.splitlines() if l.startswith("- ")]
+        self.assertEqual(len(lines), 2)
+        self.assertTrue(lines[0].startswith("- 2027-01-10 | a.org | Markets price March cut"))
+
+    def test_fallback_queries_drop_stopwords(self):
+        queries = research._fallback_queries("Will the Federal Reserve cut interest rates in March?")
+        self.assertTrue(queries)
+        self.assertNotIn("Will", queries[0].split())
+
+
 class CostTest(unittest.TestCase):
     def _usage(self, **extra):
         from types import SimpleNamespace
