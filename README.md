@@ -7,16 +7,17 @@ For every question the bot builds a **probability map**, in the style of
 and a source, combined by formulas and simulated 20,000 times. Past cases sit inside the map as
 data, one column per case, and are combined with a random pick so the spread between them reaches
 the forecast. Where it can, the map estimates the answer by two routes (past cases and mechanism)
-and shows the gap. Three models from three labs argue about the judgments that matter most, and
+and shows the gap. Claude and GPT argue about the judgments that matter most, and
 the map is checked against past cases from Wikipedia before it is posted. Research comes from
-**AskNews** and **Perplexity**. If both come back empty, GDELT's free news index supplies
+**AskNews** and **web search** (the search model's own built-in search, through OpenRouter). If
+both come back empty, GDELT's free news index supplies
 recent headlines; if that is empty too, the question is skipped so no money goes on a blind
 forecast, and the next tournament run tries it again.
 
 ```
 main.py          CLI (tournament / metaculus_cup / test_questions / postmortem)
 bot.py           ForecastBot adapter: research, then a map for every question type
-research.py      AskNews + Perplexity (GDELT fallback), summarised into a brief with numbered sources
+research.py      AskNews + web search (GDELT fallback), summarised into a brief with numbered sources
 cases.py         Past cases and base rates from Wikipedia
 mapping.py       The pipeline: draft, critique, merge and drill-down, values, debate, calibration
 gmap.py          The map engine: distributions, formulas, pick(), correlations, simulation, checks
@@ -32,11 +33,11 @@ tests/           Engine tests and an end-to-end run with scripted model replies
 
 ```mermaid
 flowchart TD
-    Q["Open question"] --> R["Research<br/>AskNews + Perplexity, in parallel<br/>GDELT if both empty; skip if all empty"]
+    Q["Open question"] --> R["Research<br/>AskNews + web search, in parallel<br/>GDELT if both empty; skip if all empty"]
     R --> B["Brief with numbered sources<br/>helper model"]
     B --> C["Past cases from Wikipedia<br/>helper model picks reference classes"]
     C --> D["Draft map, following a worked example<br/>past cases as data, two routes<br/>Claude Sonnet 5.5"]
-    D --> K["Structure critiques<br/>GPT-6.2 Sol, Gemini 4 Hydrogen"]
+    D --> K["Structure critique<br/>GPT-6.2 Sol"]
     K --> M["Merge accepted critiques, and<br/>break the most influential<br/>judgments into parts"]
     M --> V["Each of the 3 models<br/>values every judgment<br/>data nodes keep their source"]
     V --> X["Combine: median of the<br/>models' 90% ranges, per assumption"]
@@ -97,7 +98,7 @@ Names, not line numbers, so this table stays right as the code moves.
 
 | Box | File | Function or constant |
 |---|---|---|
-| Research | `research.py` | `fetch_asknews`, `fetch_perplexity`, `fetch_gdelt`, `run_research`, `_BRIEF_TASK` |
+| Research | `research.py` | `fetch_asknews`, `fetch_web`, `fetch_gdelt`, `run_research`, `_BRIEF_TASK` |
 | Past cases | `cases.py` | `find_past_cases`, `_CLASSES_TASK`, `_CASES_TASK` |
 | Map format the models write | `gmap.py` | `MAP_FORMAT_GUIDE`, `OUTPUT_RULES` |
 | Worked example | `examples.py` | `EXAMPLE_MAP`, `EXAMPLE_NOTES` |
@@ -128,8 +129,8 @@ Repository secrets (Settings, Secrets and variables, Actions):
 
 - `METACULUS_TOKEN`: from https://www.metaculus.com/aib
 - `OPENROUTER_API_KEY`: all the map, debate and helper models
-- `PERPLEXITY_API_KEY` (optional): Perplexity's own key. Without it, Perplexity Sonar runs through
-  OpenRouter, which needs Perplexity allowed in the OpenRouter key's provider settings
+- `PERPLEXITY_API_KEY` (optional, paid by you): use Perplexity for web search instead of the
+  search model's native search on the OpenRouter key
 - `ASKNEWS_CLIENT_ID` and `ASKNEWS_SECRET` (or `ASKNEWS_CLIENT_SECRET`), or `ASKNEWS_API_KEY`
 
 Optional repository variables: `RUN_BUDGET_USD` (default 5) and `QUESTION_BUDGET_USD` (default 1.5).
@@ -155,17 +156,21 @@ artifacts and open the `.html` files in a browser.
 
 ## Models and cost
 
-Plan D: mid-tier models from three labs, a cheap helper for routine steps.
+Mid-tier models from two labs, a cheap helper for routine steps. The Metaculus OpenRouter key
+allows only OpenAI, Anthropic and Google, and Gemini on it hit a free-tier limit of 20 requests a
+day, so Gemini is left out.
 
 | Role | Model |
 |---|---|
 | Draft, merge and drill-down, calibration revision, postmortems | Claude Sonnet 5.5 |
-| Structure critiques | GPT-6.2 Sol, Gemini 4 Hydrogen |
-| Values and debate (judgment nodes only) | all three |
-| Research brief, past cases, calibration check | Claude Haiku 5.5 |
+| Structure critique | GPT-6.2 Sol |
+| Values and debate (judgment nodes only) | Claude Sonnet 5.5, GPT-6.2 Sol |
+| Web search (native), research brief, past cases, calibration check | Claude Haiku 5.5 |
 
-Expected cost is roughly $0.55 per question, including its postmortem. Most of it is the draft
-map (Sonnet writes up to 40 nodes) and the three models valuing every judgment. The merge replies
+Test runs measured $0.12 to $0.17 per question for the models; native web search adds a few
+cents. Most of it is the draft map (Sonnet writes up to 40 nodes) and the two models valuing every
+judgment. Web search must stay on the native engine: OpenRouter's Exa engine is not covered by
+the Metaculus credits. Each run logs the credit left on the key. The merge replies
 with changed nodes only, to keep its output short. Each forecast's real cost is in its comment, its map
 page and `reports/summary.md`. The OpenRouter key is limited to the OpenAI, Anthropic and Google
 AI Studio providers, so pick models those providers serve. Check an ID with

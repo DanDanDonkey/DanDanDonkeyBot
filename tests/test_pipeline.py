@@ -65,10 +65,10 @@ MAPS = {
 
 # Per model: values for the first input node. Far apart, so the debate is triggered.
 SPREAD = {
-    "binary": {"Claude Sonnet 5.5": (0.2, 0.35), "GPT-6.2 Sol": (0.55, 0.75), "Gemini 4 Hydrogen": (0.4, 0.6)},
-    "numeric": {"Claude Sonnet 5.5": (80, 95), "GPT-6.2 Sol": (130, 150), "Gemini 4 Hydrogen": (100, 120)},
-    "multiple_choice": {"Claude Sonnet 5.5": (0.2, 0.3), "GPT-6.2 Sol": (0.6, 0.7), "Gemini 4 Hydrogen": (0.4, 0.5)},
-    "date": {"Claude Sonnet 5.5": (10, 40), "GPT-6.2 Sol": (200, 500), "Gemini 4 Hydrogen": (60, 200)},
+    "binary": {"Claude Sonnet 5.5": (0.2, 0.35), "GPT-6.2 Sol": (0.55, 0.75)},
+    "numeric": {"Claude Sonnet 5.5": (80, 95), "GPT-6.2 Sol": (130, 150)},
+    "multiple_choice": {"Claude Sonnet 5.5": (0.2, 0.3), "GPT-6.2 Sol": (0.6, 0.7)},
+    "date": {"Claude Sonnet 5.5": (10, 40), "GPT-6.2 Sol": (200, 500)},
 }
 
 
@@ -142,7 +142,8 @@ class FakeModels:
             values[first["id"]] = {"dist": _dist_like(first["dist"], lo, hi), "why": f"{name} view"}
             return json.dumps({"values": values})
         if step.startswith("debate: "):
-            mid = SPREAD[qtype]["Gemini 4 Hydrogen"]
+            (a_lo, a_hi), (b_lo, b_hi) = SPREAD[qtype].values()
+            mid = ((a_lo + b_lo) / 2, (a_hi + b_hi) / 2)
             return json.dumps({"values": {first["id"]: {"dist": _dist_like(first["dist"], *mid), "why": "converged"}},
                                "argument": f"{name} moves to the middle"})
         if step == "calibration: check":
@@ -176,7 +177,7 @@ class PipelineTest(unittest.TestCase):
         async def fake_asknews(q):
             return "**Article** something"
 
-        async def fake_perplexity(q):
+        async def fake_web(q):
             return "Search results"
 
         self.patches = [
@@ -184,7 +185,7 @@ class PipelineTest(unittest.TestCase):
             mock.patch.object(research, "chat", fake_chat),
             mock.patch.object(postmortem, "chat", fake_chat),
             mock.patch.object(research, "fetch_asknews", fake_asknews),
-            mock.patch.object(research, "fetch_perplexity", fake_perplexity),
+            mock.patch.object(research, "fetch_web", fake_web),
             mock.patch.object(cases, "_fetch_articles", lambda searches: [("Bills", "Bill 2019 failed.")]),
         ]
         for p in self.patches:
@@ -321,8 +322,8 @@ class PipelineTest(unittest.TestCase):
         self.assertIn("Lessons from past postmortems", ctx)
 
 
-class PerplexityRouteTest(unittest.TestCase):
-    def test_no_direct_key_goes_through_openrouter_with_citations(self):
+class WebSearchRouteTest(unittest.TestCase):
+    def test_no_perplexity_key_uses_native_search_with_citations(self):
         from types import SimpleNamespace
         message = SimpleNamespace(content="Turnout rose [1].", model_extra={"annotations": [
             {"type": "url_citation", "url_citation": {"url": "https://example.org/a"}}]})
@@ -337,9 +338,25 @@ class PerplexityRouteTest(unittest.TestCase):
         client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
         q = BinaryQuestion(question_text="Q?", page_url="https://www.metaculus.com/questions/1/", id_of_post=1, id_of_question=1)
         with mock.patch.dict(os.environ, {"PERPLEXITY_API_KEY": ""}), mock.patch.object(research, "_openrouter", lambda: client):
-            text = asyncio.run(research.fetch_perplexity(q))
-        self.assertEqual(calls["model"], llm_calls.PERPLEXITY_OPENROUTER_MODEL)
+            text = asyncio.run(research.fetch_web(q))
+        self.assertEqual(calls["model"], llm_calls.SEARCH_MODEL)
+        # native only: OpenRouter's Exa engine is not covered by the Metaculus credits
+        self.assertEqual(calls["extra_body"]["plugins"], [{"id": "web", "engine": "native"}])
         self.assertIn("[1] https://example.org/a", text)
+
+    def test_answer_without_citations_counts_as_no_research(self):
+        from types import SimpleNamespace
+        message = SimpleNamespace(content="From memory: turnout rose.", model_extra={})
+        resp = SimpleNamespace(choices=[SimpleNamespace(message=message)], model_extra={},
+                               usage=SimpleNamespace(model_extra={"cost": 0.001}, prompt_tokens=10, completion_tokens=10))
+
+        async def create(**kwargs):
+            return resp
+
+        client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+        q = BinaryQuestion(question_text="Q?", page_url="https://www.metaculus.com/questions/1/", id_of_post=1, id_of_question=1)
+        with mock.patch.dict(os.environ, {"PERPLEXITY_API_KEY": ""}), mock.patch.object(research, "_openrouter", lambda: client):
+            self.assertEqual(asyncio.run(research.fetch_web(q)), "")
 
 
 class ResearchFallbackTest(unittest.TestCase):
@@ -364,7 +381,7 @@ class ResearchFallbackTest(unittest.TestCase):
             return SimpleNamespace(text="brief")
 
         with mock.patch.object(research, "fetch_asknews", self._empty), \
-             mock.patch.object(research, "fetch_perplexity", self._empty), \
+             mock.patch.object(research, "fetch_web", self._empty), \
              mock.patch.object(research, "fetch_gdelt", fake_gdelt), \
              mock.patch.object(research, "chat", fake_chat):
             self.assertEqual(asyncio.run(research.run_research(self.q)), "brief")
@@ -376,14 +393,14 @@ class ResearchFallbackTest(unittest.TestCase):
             raise AssertionError("a model was called with no research")
 
         with mock.patch.object(research, "fetch_asknews", self._empty), \
-             mock.patch.object(research, "fetch_perplexity", self._empty), \
+             mock.patch.object(research, "fetch_web", self._empty), \
              mock.patch.object(research, "fetch_gdelt", self._empty), \
              mock.patch.object(research, "chat", no_chat):
             with self.assertRaises(research.NoResearch):
                 asyncio.run(research.run_research(self.q))
 
-    def test_gdelt_not_called_when_perplexity_works(self):
-        async def perplexity(question):
+    def test_gdelt_not_called_when_web_search_works(self):
+        async def web(question):
             return "facts"
 
         async def gdelt(question):
@@ -394,7 +411,7 @@ class ResearchFallbackTest(unittest.TestCase):
             return SimpleNamespace(text="brief")
 
         with mock.patch.object(research, "fetch_asknews", self._empty), \
-             mock.patch.object(research, "fetch_perplexity", perplexity), \
+             mock.patch.object(research, "fetch_web", web), \
              mock.patch.object(research, "fetch_gdelt", gdelt), \
              mock.patch.object(research, "chat", fake_chat):
             asyncio.run(research.run_research(self.q))

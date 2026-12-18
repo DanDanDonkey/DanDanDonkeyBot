@@ -21,6 +21,7 @@ from llm_calls import (
     MAP_MODEL,
     RUN_COSTS,
     get_cached_llm,
+    log_key_credit,
     require_openrouter_key,
 )
 from postmortem import compute_stats, refresh_resolutions, review_resolved, write_track_record
@@ -146,6 +147,7 @@ if __name__ == "__main__":
         raise SystemExit(0)
 
     require_openrouter_key()
+    log_key_credit()
     run_mode: Literal["tournament", "metaculus_cup", "test_questions"] = args.mode
     publish = run_mode != "test_questions"
     skip_previous = run_mode == "tournament"

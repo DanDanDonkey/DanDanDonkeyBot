@@ -21,7 +21,10 @@ from forecasting_tools import GeneralLlm
 logger = logging.getLogger(__name__)
 
 ###############################################################################
-# MODELS (plan D: mid-tier models from three labs, a cheap helper for routine steps)
+# MODELS (mid-tier models from two labs, a cheap helper for routine steps)
+#
+# The Metaculus OpenRouter key allows only OpenAI, Anthropic and Google, and its Google
+# route hit a free-tier limit of 20 requests a day, so Gemini is left out.
 ###############################################################################
 
 # Drafts the map, merges critiques, answers calibration flags, writes postmortems.
@@ -29,27 +32,24 @@ MAP_MODEL = "anthropic/claude-sonnet-5.5"
 # Critique the drafted map's structure.
 CRITIC_MODELS = {
     "GPT-6.2 Sol": "openai/gpt-6.2-sol",
-    "Gemini 4 Hydrogen": "google/gemini-4-hydrogen",
 }
 # Each fills in its own values for the shared map, then debates contested nodes.
 DEBATE_MODELS = {
     "Claude Sonnet 5.5": MAP_MODEL,
     "GPT-6.2 Sol": "openai/gpt-6.2-sol",
-    "Gemini 4 Hydrogen": "google/gemini-4-hydrogen",
 }
 # Routine reading and formatting: research brief, Wikipedia cases, calibration checks.
 HELPER_MODEL = "anthropic/claude-haiku-5.5"
 # First try at fixing a map that failed validation (usually one bad formula or id).
 REPAIR_MODEL = HELPER_MODEL
-# Perplexity: called with its own key if PERPLEXITY_API_KEY is set, otherwise through OpenRouter.
+# Web search: this model with its provider's own (native) search, through OpenRouter.
+# Metaculus's credits cover native search but not OpenRouter's Exa engine.
+SEARCH_MODEL = HELPER_MODEL
+# Perplexity, used instead only if PERPLEXITY_API_KEY is set (a personal, paid key).
 PERPLEXITY_MODEL = "sonar"
-# The same search through OpenRouter, used when there is no direct Perplexity key.
-PERPLEXITY_OPENROUTER_MODEL = "perplexity/sonar"
 
-# Per-model request settings. Gemini 4 Hydrogen used its whole timeout at default
-# reasoning effort, so it runs at low effort with a longer timeout.
+# Per-model request settings.
 MODEL_SETTINGS: dict[str, dict] = {
-    "google/gemini-4-hydrogen": {"timeout": 300, "reasoning": {"effort": "low"}},
     "anthropic/claude-sonnet-5.5": {"reasoning": {"effort": "medium"}},
     "openai/gpt-6.2-sol": {"reasoning": {"effort": "medium"}},
 }
@@ -58,11 +58,34 @@ MODEL_SETTINGS: dict[str, dict] = {
 FALLBACK_PRICES = {
     "anthropic/claude-sonnet-5.5": (2.0, 10.0),
     "openai/gpt-6.2-sol": (2.0, 10.0),
-    "google/gemini-4-hydrogen": (1.5, 7.5),
     "anthropic/claude-haiku-5.5": (0.1, 0.5),
     "sonar": (1.0, 1.0),
-    "perplexity/sonar": (1.0, 1.0),
 }
+
+def log_key_credit() -> dict | None:
+    """Log what is left on the OpenRouter key (for a Metaculus key, the donated credit)."""
+    import httpx
+
+    key = os.environ.get("OPENROUTER_API_KEY", "")
+    if not key:
+        return None
+    try:
+        resp = httpx.get(
+            "https://openrouter.ai/api/v1/key",
+            headers={"Authorization": f"Bearer {key}"},
+            timeout=20,
+        )
+        data = resp.json().get("data") or {}
+    except Exception as e:
+        logger.warning(f"Could not read the OpenRouter key's credit: {e}")
+        return None
+    limit, left = data.get("limit"), data.get("limit_remaining")
+    if isinstance(limit, (int, float)) and isinstance(left, (int, float)):
+        logger.info(f"OpenRouter key credit: ${left:.2f} left of ${limit:.2f}")
+    else:
+        logger.info(f"OpenRouter key has no credit limit; used ${float(data.get('usage') or 0):.2f} so far")
+    return data
+
 
 ###############################################################################
 # BUDGET

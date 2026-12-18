@@ -52,7 +52,7 @@ def _slug(question: MetaculusQuestion) -> str:
 
 
 class DanDanDonkeyBot(ForecastBot):
-    """Live bot: AskNews + Perplexity research, Wikipedia past cases, debated probability maps."""
+    """Live bot: AskNews + web search research, Wikipedia past cases, debated probability maps."""
 
     _max_concurrent_questions = 3
 

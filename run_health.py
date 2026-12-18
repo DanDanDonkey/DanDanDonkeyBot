@@ -23,15 +23,15 @@ def reset() -> None:
     _warnings.clear()
 
 
-def record_research(url: str, *, asknews: bool, perplexity: bool, gdelt: bool = False) -> None:
-    if not (asknews or perplexity or gdelt):
-        _problems.append(f"{url}: no research (AskNews, Perplexity and GDELT all empty); skipped")
+def record_research(url: str, *, asknews: bool, web: bool, gdelt: bool = False) -> None:
+    if not (asknews or web or gdelt):
+        _problems.append(f"{url}: no research (AskNews, web search and GDELT all empty); skipped")
     elif gdelt:
-        _problems.append(f"{url}: AskNews and Perplexity both empty; GDELT headlines only")
+        _problems.append(f"{url}: AskNews and web search both empty; GDELT headlines only")
     elif not asknews:
         _warnings.append(f"{url}: no AskNews articles")
-    elif not perplexity:
-        _warnings.append(f"{url}: no Perplexity results")
+    elif not web:
+        _warnings.append(f"{url}: no web search results")
 
 
 def record_gdelt_probe(articles: int) -> None:

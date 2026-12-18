@@ -1,6 +1,8 @@
-"""Research: AskNews (news) and Perplexity (web search with citations), then a brief.
+"""Research: AskNews (news) and web search with citations, then a brief.
 
-Both sources run in parallel. If both come back empty, GDELT's free news index is the
+Web search is the search model's own (native) search through OpenRouter, paid from the
+OpenRouter credits; with PERPLEXITY_API_KEY set it is Perplexity instead. Both sources
+run in parallel. If both come back empty, GDELT's free news index is the
 fallback: headlines with dates and links, no article text. If that is empty too, the
 question is skipped (NoResearch) so no model money is spent forecasting blind; the
 tournament run picks it up again next time. The helper model turns their output into one brief with
@@ -25,7 +27,7 @@ from llm_calls import (
     FALLBACK_PRICES,
     HELPER_MODEL,
     PERPLEXITY_MODEL,
-    PERPLEXITY_OPENROUTER_MODEL,
+    SEARCH_MODEL,
     _cost_from_response,
     _openrouter,
     chat,
@@ -37,7 +39,7 @@ from llm_calls import (
 logger = logging.getLogger(__name__)
 
 _ASKNEWS_CAP = 12_000
-_PERPLEXITY_CAP = 8_000
+_WEB_CAP = 8_000
 # The AskNews free tier allows about one call every 10 seconds, and each search makes
 # two calls, so questions take turns.
 _asknews_lock = asyncio.Lock()
@@ -70,7 +72,7 @@ async def fetch_asknews(question: MetaculusQuestion) -> str:
         return ""
 
 
-_PERPLEXITY_PROMPT = """
+_SEARCH_PROMPT = """
 I am forecasting this question and need the facts, not a forecast.
 
 Question: {question}
@@ -101,43 +103,50 @@ def _citations(resp) -> list[str]:
     return [u for u in urls if u]
 
 
-async def _perplexity_via_openrouter(prompt: str) -> str:
-    """Perplexity Sonar through OpenRouter, for when there is no direct Perplexity key."""
+async def _native_web_search(prompt: str) -> str:
+    """The search model with its provider's built-in web search, through OpenRouter.
+
+    engine "native" never falls back to Exa, which the Metaculus credits don't cover;
+    without native search the model answers unsearched, and an answer with no
+    citations is dropped.
+    """
     check_budget()
     try:
         resp = await asyncio.wait_for(
             _openrouter().chat.completions.create(
-                model=PERPLEXITY_OPENROUTER_MODEL,
+                model=SEARCH_MODEL,
                 messages=[{"role": "user", "content": prompt}],
-                max_tokens=2000,
-                extra_body={"usage": {"include": True}},
+                max_tokens=3000,
+                extra_body={
+                    "plugins": [{"id": "web", "engine": "native"}],
+                    "usage": {"include": True},
+                },
             ),
-            timeout=120,
+            timeout=180,
         )
     except Exception as e:
-        logger.warning(
-            f"Perplexity via OpenRouter failed: {e}. If OpenRouter refused the provider, "
-            "allow Perplexity in the OpenRouter key's provider settings."
-        )
+        logger.warning(f"Web search via OpenRouter failed: {e}")
         return ""
-    record_cost("research: perplexity", _cost_from_response(PERPLEXITY_OPENROUTER_MODEL, resp.usage))
+    record_cost("research: web search", _cost_from_response(SEARCH_MODEL, resp.usage))
     text = (resp.choices[0].message.content or "") if resp.choices else ""
-    urls = _citations(resp)
-    if text and urls:
-        text += "\n\nCitations:\n" + "\n".join(f"[{i}] {url}" for i, url in enumerate(urls, 1))
-    return text[:_PERPLEXITY_CAP]
+    urls = list(dict.fromkeys(_citations(resp)))
+    if not urls:
+        logger.warning("Web search returned no citations; treating it as no research")
+        return ""
+    text += "\n\nCitations:\n" + "\n".join(f"[{i}] {url}" for i, url in enumerate(urls, 1))
+    return text[:_WEB_CAP]
 
 
-async def fetch_perplexity(question: MetaculusQuestion) -> str:
-    """Perplexity with its own key if there is one, otherwise through OpenRouter."""
-    prompt = _PERPLEXITY_PROMPT.format(
+async def fetch_web(question: MetaculusQuestion) -> str:
+    """Perplexity with a personal key if there is one, otherwise native web search."""
+    prompt = _SEARCH_PROMPT.format(
         question=question.question_text,
         criteria=question.resolution_criteria or "",
         today=datetime.now().strftime("%Y-%m-%d"),
     )
     key = os.environ.get("PERPLEXITY_API_KEY", "").strip()
     if not key:
-        return await _perplexity_via_openrouter(prompt)
+        return await _native_web_search(prompt)
     from openai import AsyncOpenAI
 
     check_budget()
@@ -171,7 +180,7 @@ async def fetch_perplexity(question: MetaculusQuestion) -> str:
     citations = _citations(resp)
     if citations:
         text += "\n\nCitations:\n" + "\n".join(f"[{i}] {url}" for i, url in enumerate(citations, 1))
-    return text[:_PERPLEXITY_CAP]
+    return text[:_WEB_CAP]
 
 
 ###############################################################################
@@ -309,16 +318,14 @@ Sections:
 
 
 async def run_research(question: MetaculusQuestion) -> str:
-    asknews, perplexity = await asyncio.gather(
-        fetch_asknews(question), fetch_perplexity(question)
-    )
-    gdelt = "" if (asknews or perplexity) else await fetch_gdelt(question)
+    asknews, web = await asyncio.gather(fetch_asknews(question), fetch_web(question))
+    gdelt = "" if (asknews or web) else await fetch_gdelt(question)
     run_health.record_research(
-        question.page_url, asknews=bool(asknews), perplexity=bool(perplexity), gdelt=bool(gdelt)
+        question.page_url, asknews=bool(asknews), web=bool(web), gdelt=bool(gdelt)
     )
-    if not (asknews or perplexity or gdelt):
+    if not (asknews or web or gdelt):
         raise NoResearch(
-            "AskNews, Perplexity and GDELT all returned nothing; skipped so no model "
+            "AskNews, web search and GDELT all returned nothing; skipped so no model "
             "money is spent forecasting blind"
         )
 
@@ -333,7 +340,7 @@ async def run_research(question: MetaculusQuestion) -> str:
         Today: {datetime.now().strftime("%Y-%m-%d")}
         """
     )
-    material += f"\n\n## AskNews articles\n{asknews or '(none)'}\n\n## Perplexity search\n{perplexity or '(none)'}\n"
+    material += f"\n\n## AskNews articles\n{asknews or '(none)'}\n\n## Web search\n{web or '(none)'}\n"
     if gdelt:
         material += f"\n## GDELT headlines (fallback: titles only)\n{gdelt}\n"
     result = await chat(HELPER_MODEL, _BRIEF_TASK, shared=material, step="research: brief", max_tokens=2500)

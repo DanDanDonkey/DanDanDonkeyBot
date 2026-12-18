@@ -8,7 +8,7 @@ For one question:
     drills down: it breaks the one or two most influential judgments into parts, where
     the parts have their own data or are easier to estimate. It replies with the
     changed nodes only, which keeps the output (the expensive part) short.
- 4. All three debate models fill in their own values for every judgment node. Data
+ 4. Every debate model fills in their own values for every judgment node. Data
     nodes (numbers from sources and past cases) keep the value the map gives them.
  5. Values are combined node by node (median of each model's 90% range).
  6. Sensitivity analysis finds the assumptions that move the answer most. Where the
@@ -551,8 +551,8 @@ def find_contested(
 
 
 _DEBATE_TASK = """
-You are {name}, one of three forecasters. The forecast depends most on the assumptions
-below, and the three of you disagree on them enough to move the answer.
+You are {name}, one of {n_models} forecasters. The forecast depends most on the assumptions
+below, and you disagree on them enough to move the answer.
 
 {map_description}
 
@@ -605,7 +605,7 @@ async def debate(shared: str, m: dict, sim: gmap.SimResult, spec: QuestionSpec,
     replies = await asyncio.gather(*(
         chat_json(
             DEBATE_MODELS[n],
-            _DEBATE_TASK.format(name=n, map_description=description, contested=block),
+            _DEBATE_TASK.format(name=n, n_models=len(names), map_description=description, contested=block),
             shared=shared,
             step=f"debate: {n}",
         )
@@ -975,7 +975,7 @@ def reasoning_markdown(fc: MapForecast) -> str:
             lines.append(f"- **{label}**: models' values implied {', '.join(f'{k} {v}' for k, v in c['forecast_by_model'].items())}.")
         lines.append(f"- Before debate: {rec['combined_forecast']}. After: {rec.get('debated_forecast', rec['combined_forecast'])}.")
     else:
-        lines.append("- The three models agreed closely enough on the influential assumptions that no debate round was needed.")
+        lines.append("- The models agreed closely enough on the influential assumptions that no debate round was needed.")
     cal = rec.get("calibration") or {}
     lines += ["", "### Calibration against past cases"]
     check = cal.get("check") or {}
