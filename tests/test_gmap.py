@@ -255,6 +255,16 @@ class ReferenceClassTest(unittest.TestCase):
             "routes": ["base", "chain"], "output": "p_yes"}
         self.assertEqual(gmap.shared_route_evidence(m)[1], ["ukraine martial law (current period)"])
 
+    def test_signed_changes_and_route_gaps_are_not_flagged(self):
+        m = {"nodes": [
+            {"id": "growth", "kind": "input", "unit": "change", "dist": {"type": "normal", "p5": -0.04, "p95": 0.1}},
+            {"id": "a", "kind": "input", "unit": "usd", "dist": {"type": "normal", "p5": 90, "p95": 110}},
+            {"id": "b", "kind": "formula", "unit": "usd", "formula": "a * (1 + growth)"},
+            {"id": "gap", "kind": "formula", "unit": "usd", "formula": "b - a"}],
+            "output": "b"}
+        sim = gmap.simulate(m, "numeric")
+        self.assertEqual(gmap.sanity_warnings(m, sim, "numeric"), [])
+
     def test_worked_example_is_a_valid_map(self):
         import examples
         sim = gmap.simulate(examples.EXAMPLE_MAP, "binary")

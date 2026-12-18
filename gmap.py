@@ -68,7 +68,9 @@ Node fields:
 - "section": the block of the map the node sits in, like "Past cases", "Route A: past
   cases", "Route B: mechanism", "Adjustments", "Result". "group": a column inside a
   section, such as one past case; nodes with the same group are drawn in one column.
-- "unit": probability, count, years, days, per year, multiplier, USD, people, ...
+- "unit": probability, count, years, days, per year, multiplier, change, USD, people, ...
+  "multiplier" is a factor around 1 that scales something and is never negative;
+  "change" is a signed growth rate or difference (-0.03 for a 3% fall), which can be.
   Counts, durations and prices can never be negative: use lognormal for them.
 - "routes" (optional): two node ids that estimate the same quantity in different ways,
   usually from past cases and from the mechanism. The engine compares them.
@@ -138,11 +140,17 @@ _ALLOWED_FUNCS = {
 }
 _RESERVED = set(_ALLOWED_FUNCS) | {"min", "max", "clip", "where", "pick", "mean", "chance", "and", "or", "not", "if", "else"}
 ROLES = {"data", "judgment"}
-# Units whose samples can never be negative.
+# Units whose samples can never be negative. Inputs are checked against all of them.
+# Formulas only against the units that are unambiguous: a formula in USD may be a
+# difference between two routes, which is meant to go negative.
 NONNEGATIVE_UNITS = {
     "count", "counts", "number", "years", "year", "days", "day", "months", "month", "weeks",
     "per year", "per month", "per day", "rate", "multiplier", "usd", "dollars", "people",
     "price", "probability", "share",
+}
+STRICT_NONNEGATIVE_UNITS = {
+    "count", "counts", "number", "years", "year", "days", "day", "months", "month", "weeks",
+    "people", "price",
 }
 
 
@@ -787,10 +795,11 @@ def sanity_warnings(m: dict, result: SimResult, question_type: str, route_gap: f
         s = result.samples[node["id"]]
         name = f"{node.get('label') or node['id']} ({node['id']})"
         unit = str(node.get("unit") or "").lower()
-        if unit in NONNEGATIVE_UNITS and float(np.mean(s < 0)) > 0.01:
+        units = NONNEGATIVE_UNITS if node.get("kind") == "input" else STRICT_NONNEGATIVE_UNITS
+        if unit in units and float(np.mean(s < 0)) > 0.01:
             warnings.append(
                 f"{name} is measured in {unit} but goes negative in {np.mean(s < 0):.0%} of samples. "
-                "Use a lognormal or clip it."
+                "Use a lognormal or clip it, or if it is a signed change, give it the unit 'change'."
             )
         if _is_probability_node(node) and (float(s.min()) < -1e-9 or float(s.max()) > 1 + 1e-9):
             warnings.append(f"{name} is a probability but takes values outside 0 to 1.")
