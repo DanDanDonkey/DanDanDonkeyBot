@@ -3,152 +3,142 @@ import asyncio
 import json
 import logging
 import os
-import re
 from datetime import datetime
 from typing import Literal
 
 import dotenv
+
 dotenv.load_dotenv()
 
-from forecasting_tools import GeneralLlm, MetaculusClient
+from forecasting_tools import MetaculusClient
 
-from bot import DanDanDonkeyBot, _extract_community_float
-from ensemble import (
-    COMMUNITY_WEIGHT_DEFAULT,
-    COMMUNITY_WEIGHT_ECON,
-    DEBATE_SPREAD_THRESHOLD,
-    ENSEMBLE_MODELS,
-    EXTREMIZATION_ALPHA,
+import run_health
+from bot import RUN_LOG, DanDanDonkeyBot
+from llm_calls import (
+    DEBATE_MODELS,
+    HELPER_MODEL,
+    MAP_MODEL,
+    RUN_COSTS,
+    get_cached_llm,
+    log_key_credit,
+    require_openrouter_key,
 )
-from llm_calls import MAX_TOKENS_FORECAST, MAX_TOKENS_RESEARCH
-from postmortem import compute_postmortem_stats
+from postmortem import compute_stats, refresh_resolutions, review_resolved, write_track_record
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
+logging.basicConfig(
+    level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s"
+)
 logging.getLogger("LiteLLM").setLevel(logging.WARNING)
 logging.getLogger("LiteLLM").propagate = False
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 logger = logging.getLogger(__name__)
 
-EXAMPLE_QUESTIONS = [
-    "https://www.metaculus.com/questions/25523/nigel-farage-uk-pm-before-jan-1-2035/",
-]
+TEST_TOURNAMENT = "bot-testing-area"
+
+# Credit floors on the OpenRouter key, so the prize tournaments keep first call on the
+# donated credit: the Metaculus Cup (practice, no prizes for bots) stops well before
+# the seasonal tournament and MiniBench do.
+CREDIT_FLOOR_USD = {
+    "tournament": float(os.environ.get("TOURNAMENT_CREDIT_FLOOR_USD") or 5),
+    "metaculus_cup": float(os.environ.get("CUP_CREDIT_FLOOR_USD") or 40),
+    "test_questions": 2.0,
+}
+
+
+def credit_below_floor(credit: dict | None, run_mode: str) -> bool:
+    """True if the key reports less credit left than this mode's floor."""
+    left = (credit or {}).get("limit_remaining")
+    if not isinstance(left, (int, float)):
+        return False  # no limit on the key, or it could not be read: carry on
+    floor = CREDIT_FLOOR_USD.get(run_mode, 0.0)
+    if left < floor:
+        logger.warning(f"Only ${left:.2f} of credit left, below the ${floor:.2f} floor for {run_mode}; not forecasting")
+        return True
+    return False
+TEST_TYPES = ("binary", "numeric", "multiple_choice", "date")
 
 
 ###############################################################################
 # SUMMARY REPORT
 ###############################################################################
 
-def save_summary_report(
-    forecast_reports: list,
-    output_path: str = "reports/summary.md",
-) -> None:
+def save_summary_report(forecast_reports: list, output_path: str = "reports/summary.md") -> None:
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
-
-    rows = []
-    for report in forecast_reports:
-        if isinstance(report, Exception):
-            continue
-        try:
-            question  = report.question
-            q_short   = question.question_text[:80] + ("..." if len(question.question_text) > 80 else "")
-            url       = getattr(question, "page_url", "")
-            community_raw = _extract_community_float(question)
-            community_str = f"{community_raw*100:.1f}%" if community_raw is not None else "N/A"
-
-            final_pred = None
-            reasoning  = ""
-            for pred_report in getattr(report, "prediction_reports", []):
-                pred = getattr(pred_report, "prediction", None)
-                if isinstance(pred, float):
-                    final_pred = pred
-                reasoning = getattr(pred_report, "reasoning", "") or ""
-
-            if final_pred is None:
-                continue
-
-            final_str = f"{final_pred*100:.1f}%"
-            delta_str = "N/A"
-            if community_raw is not None:
-                delta     = (final_pred - community_raw) * 100
-                delta_str = f"{delta:+.1f}pp"
-
-            p1_probs, p2_probs = [], []
-            p2_ran = "Phase 2 — Skipped" not in reasoning
-
-            for line in reasoning.split("\n"):
-                if "Phase 1" in line and "%" in line:
-                    p1_probs += [float(m) for m in re.findall(r'(\d+\.?\d*)%', line)]
-                if "Phase 2" in line and "%" in line and "Skipped" not in line:
-                    p2_probs += [float(m) for m in re.findall(r'(\d+\.?\d*)%', line)]
-
-            spread_match = re.search(r'spread[:\s]+(\d+)pp', reasoning)
-            spread_str   = f"{spread_match.group(1)}pp" if spread_match else "N/A"
-            p1_str = f"{sum(p1_probs)/len(p1_probs):.1f}%" if p1_probs else "N/A"
-            p2_str = f"{sum(p2_probs)/len(p2_probs):.1f}%" if p2_probs else ("skipped" if not p2_ran else "N/A")
-
-            rows.append({
-                "question": q_short, "url": url,
-                "community": community_str,
-                "p1_avg": p1_str, "p1_spread": spread_str,
-                "p2_ran": p2_ran, "p2_avg": p2_str,
-                "final": final_str, "delta": delta_str,
-            })
-        except Exception as e:
-            logger.warning(f"Could not parse report for summary: {e}")
-
-    p2_count = sum(1 for r in rows if r.get("p2_ran", False))
-    p2_rate  = f"{p2_count}/{len(rows)} ({p2_count/len(rows)*100:.0f}%)" if rows else "0/0"
-    now      = datetime.now().strftime("%Y-%m-%d %H:%M")
-
+    failed = [r for r in forecast_reports if isinstance(r, BaseException)]
+    now = datetime.now().strftime("%Y-%m-%d %H:%M")
     md = [
-        "# DanDanDonkeyBot v9 — Forecast Summary",
-        f"*Generated: {now} | Questions: {len(rows)}*",
-        f"*Ensemble: {', '.join(ENSEMBLE_MODELS.keys())} | α={EXTREMIZATION_ALPHA}*",
-        f"*Community weight: {COMMUNITY_WEIGHT_DEFAULT} (default) / {COMMUNITY_WEIGHT_ECON} (econ) | "
-        f"Phase 2 threshold: {DEBATE_SPREAD_THRESHOLD*100:.0f}pp | Phase 2 triggered: {p2_rate}*",
+        "# DanDanDonkeyBot run summary",
+        f"*{now} | forecasts made: {len(RUN_LOG)} | failed: {len(failed)} | "
+        f"model cost this run: ${RUN_COSTS.spent:.2f} of ${RUN_COSTS.limit:.2f} cap*",
+        f"*Map: {MAP_MODEL} | debate: {', '.join(DEBATE_MODELS)} | helper: {HELPER_MODEL}*",
         "",
-        "| # | Question | Community | P1 Avg | P1 Spread | P2? | P2 Avg | Final | Δ Community |",
-        "|---|----------|-----------|--------|-----------|-----|--------|-------|-------------|",
+        "| # | Question | Type | Forecast | Debated | Calibration flags | Cost | Map |",
+        "|---|---|---|---|---|---|---|---|",
     ]
-    for i, r in enumerate(rows, 1):
-        q_cell  = f"[{r['question']}]({r['url']})" if r['url'] else r['question']
-        p2_flag = "✓" if r.get("p2_ran") else "–"
+    for i, row in enumerate(RUN_LOG, 1):
+        title = row["title"][:80] + ("..." if len(row["title"]) > 80 else "")
+        q_cell = f"[{title}]({row['url']})" if row.get("url") else title
+        cost = f"${row['cost']:.2f}" if row.get("cost") is not None else "?"
+        map_link = os.path.relpath(row["map"], os.path.dirname(output_path))
         md.append(
-            f"| {i} | {q_cell} | {r['community']} | {r['p1_avg']} | "
-            f"{r['p1_spread']} | {p2_flag} | {r['p2_avg']} | {r['final']} | {r['delta']} |"
+            f"| {i} | {q_cell} | {row['type']} | {row['forecast']} | "
+            f"{'yes' if row['debated'] else 'no'} | {row['flags']} | {cost} | [view]({map_link}) |"
         )
-
-    md += ["", "## Diverged from Community (>5pp)", ""]
-    diverged = [
-        r for r in rows
-        if r["delta"] != "N/A"
-        and abs(float(r["delta"].replace("pp", "").replace("+", ""))) > 5
-    ]
-    if diverged:
-        for r in diverged:
-            p2_flag = " [debated]" if r.get("p2_ran") else " [no debate]"
-            md.append(f"- **{r['delta']}**{p2_flag} — {r['question']}")
-    else:
-        md.append("- None — all within 5pp of community.")
-
-    stats = compute_postmortem_stats()
-    if "error" not in stats:
-        md += [
-            "", "## Postmortem Stats (resolved questions)", "",
-            f"- Resolved: {stats['n_resolved']}",
-            f"- Bot Brier: {stats['avg_brier']:.4f}",
-            f"- Community Brier: {stats.get('avg_community_brier', 'N/A')}",
-            f"- Phase 2 Brier: {stats.get('phase2_brier', 'N/A')}",
-            f"- No-Phase-2 Brier: {stats.get('no_phase2_brier', 'N/A')}",
-        ]
-        if stats.get("recommendations"):
-            md += ["", "### Tuning Recommendations"]
-            for rec in stats["recommendations"]:
-                md.append(f"- {rec}")
-
+    if failed:
+        md += ["", "## Failed", ""] + [f"- {type(e).__name__}: {str(e)[:300]}" for e in failed]
+    if RUN_COSTS.by_step:
+        md += ["", "## Cost by step (whole run)", ""]
+        for step, amount in sorted(RUN_COSTS.by_step.items(), key=lambda kv: -kv[1]):
+            md.append(f"- {step}: ${amount:.3f}")
+    stats = compute_stats()
+    md += ["", "## Track record", "", "```json", json.dumps(stats, indent=2), "```"]
     with open(output_path, "w") as f:
-        f.write("\n".join(md))
+        f.write("\n".join(md) + "\n")
     logger.info(f"Summary report saved to {output_path}")
+
+
+def _build_bot(*, publish: bool, skip_previous: bool) -> DanDanDonkeyBot:
+    return DanDanDonkeyBot(
+        research_reports_per_question=1,
+        predictions_per_research_report=1,
+        use_research_summary_to_forecast=False,
+        publish_reports_to_metaculus=publish,
+        folder_to_save_reports_to="reports",
+        skip_previously_forecasted_questions=skip_previous,
+        extra_metadata_in_explanation=True,
+        enable_summarize_research=False,
+        # Only for ForecastBot internals; the pipeline calls its models directly.
+        llms={
+            "default": get_cached_llm(MAP_MODEL),
+            "parser": get_cached_llm(HELPER_MODEL),
+            "researcher": get_cached_llm(HELPER_MODEL),
+            "summarizer": None,
+        },
+    )
+
+
+def _one_of_each_type(client: MetaculusClient) -> list:
+    """One open question of each type from the bot-testing area, to exercise every path."""
+    questions = client.get_all_open_questions_from_tournament(TEST_TOURNAMENT)
+    picked = {}
+    for q in questions:
+        qtype = getattr(q, "question_type", None)
+        if qtype in TEST_TYPES and qtype not in picked:
+            picked[qtype] = q
+    missing = [t for t in TEST_TYPES if t not in picked]
+    if missing:
+        logger.warning(f"No open {', '.join(missing)} question in {TEST_TOURNAMENT}")
+    return list(picked.values())
+
+
+async def _postmortems() -> None:
+    try:
+        n = await review_resolved()
+        if n:
+            logger.info(f"Wrote {n} postmortem(s)")
+    except Exception as e:
+        logger.warning(f"Postmortems skipped: {e}")
 
 
 ###############################################################################
@@ -156,69 +146,72 @@ def save_summary_report(
 ###############################################################################
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="DanDanDonkeyBot v9")
+    parser = argparse.ArgumentParser(description="DanDanDonkeyBot")
     parser.add_argument(
         "--mode",
         choices=["tournament", "metaculus_cup", "test_questions", "postmortem"],
         default="tournament",
     )
     args = parser.parse_args()
-
-    if args.mode == "postmortem":
-        stats = compute_postmortem_stats()
-        print(json.dumps(stats, indent=2))
-        exit(0)
-
-    run_mode: Literal["tournament", "metaculus_cup", "test_questions"] = args.mode
-
-    danbot = DanDanDonkeyBot(
-        research_reports_per_question=1,
-        predictions_per_research_report=3,
-        use_research_summary_to_forecast=False,
-        publish_reports_to_metaculus=True,
-        folder_to_save_reports_to="reports",
-        skip_previously_forecasted_questions=True,
-        extra_metadata_in_explanation=True,
-        llms={
-            "researcher": GeneralLlm(
-                model="openrouter/deepseek/deepseek-r1",
-                temperature=0.2, timeout=120, allowed_tries=2,
-                max_tokens=MAX_TOKENS_RESEARCH,
-            ),
-            "default": GeneralLlm(
-                model="openrouter/deepseek/deepseek-r1",
-                temperature=0.3, timeout=240, allowed_tries=2,
-                max_tokens=MAX_TOKENS_FORECAST,
-            ),
-            "summarizer": GeneralLlm(
-                model="openrouter/deepseek/deepseek-r1",
-                temperature=0.2, timeout=120, allowed_tries=2,
-            ),
-            "parser": GeneralLlm(
-                model="openrouter/deepseek/deepseek-r1",
-                temperature=0.1, timeout=120, allowed_tries=2,
-            ),
-        },
-    )
-
     client = MetaculusClient()
 
+    if args.mode == "postmortem":
+        require_openrouter_key()
+        try:
+            logger.info(f"Refreshed {refresh_resolutions(client)} resolutions")
+        except Exception as e:
+            logger.warning(f"Could not refresh resolutions: {e}")
+        asyncio.run(_postmortems())
+        write_track_record()
+        print(json.dumps(compute_stats(), indent=2))
+        raise SystemExit(0)
+
+    require_openrouter_key()
+    run_mode: Literal["tournament", "metaculus_cup", "test_questions"] = args.mode
+    if credit_below_floor(log_key_credit(), run_mode):
+        raise SystemExit(0)
+    publish = run_mode != "test_questions"
+    # The Cup runs every 2 days; re-forecasting every open question each time would
+    # spend more on practice than on the prize tournaments.
+    skip_previous = run_mode in ("tournament", "metaculus_cup")
+
+    danbot = _build_bot(publish=publish, skip_previous=skip_previous)
+    run_health.reset()
+    try:
+        logger.info(f"Refreshed {refresh_resolutions(client)} resolutions from Metaculus")
+    except Exception as e:
+        logger.warning(f"Could not refresh resolutions: {e}")
+
     if run_mode == "tournament":
-        reports1 = asyncio.run(danbot.forecast_on_tournament(
-            client.CURRENT_AI_COMPETITION_ID, return_exceptions=True))
-        reports2 = asyncio.run(danbot.forecast_on_tournament(
-            client.CURRENT_MINIBENCH_ID, return_exceptions=True))
+        reports1 = asyncio.run(
+            danbot.forecast_on_tournament(client.CURRENT_AI_COMPETITION_ID, return_exceptions=True)
+        )
+        reports2 = asyncio.run(
+            danbot.forecast_on_tournament(client.CURRENT_MINIBENCH_ID, return_exceptions=True)
+        )
         forecast_reports = reports1 + reports2
-
     elif run_mode == "metaculus_cup":
-        danbot.skip_previously_forecasted_questions = False
-        forecast_reports = asyncio.run(danbot.forecast_on_tournament(
-            client.CURRENT_METACULUS_CUP_ID, return_exceptions=True))
-
-    elif run_mode == "test_questions":
-        danbot.skip_previously_forecasted_questions = False
-        questions = [client.get_question_by_url(url) for url in EXAMPLE_QUESTIONS]
+        forecast_reports = asyncio.run(
+            danbot.forecast_on_tournament(client.CURRENT_METACULUS_CUP_ID, return_exceptions=True)
+        )
+    else:
+        questions = _one_of_each_type(client)
         forecast_reports = asyncio.run(danbot.forecast_questions(questions, return_exceptions=True))
 
-    danbot.log_report_summary(forecast_reports)
+    ok = [r for r in forecast_reports if not isinstance(r, BaseException)]
+    failed = [r for r in forecast_reports if isinstance(r, BaseException)]
+    logger.info(f"Forecasts complete: {len(ok)} ok, {len(failed)} failed, model cost ${RUN_COSTS.spent:.2f}")
+    for err in failed:
+        logger.error(f"Forecast failed: {type(err).__name__}: {err}")
+
+    if run_mode != "test_questions":
+        asyncio.run(_postmortems())
     save_summary_report(forecast_reports)
+    write_track_record()
+    run_health.log_summary()
+    danbot.log_report_summary(forecast_reports)
+
+    # Test mode exists to check the live pipeline, so a degraded run must fail it.
+    if run_mode == "test_questions" and (failed or run_health.problems() or not ok):
+        logger.error("Test run degraded: see the Health lines above.")
+        raise SystemExit(1)
