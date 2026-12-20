@@ -3,7 +3,8 @@ name: Forecast on new AI tournament questions
 # One run stays up for about 5.5 hours and checks the seasonal tournament, MiniBench
 # and the Metaculus Cup for new questions every 10 minutes. Seasonal questions are open
 # for only about 3 hours, and GitHub often starts scheduled runs hours late, so the
-# schedule below only restarts the bot: while a run is going, the next one waits.
+# schedule below is only a backstop: each run that finishes cleanly starts the next one
+# itself, and while a run is going, the next one waits.
 on:
   workflow_dispatch:
   schedule:
@@ -11,7 +12,7 @@ on:
 
 permissions:
   contents: read
-  actions: read
+  actions: write  # to start the next run
 
 # Runs share one memory artifact, so they take turns: two runs saving at once would
 # drop one run's records.
@@ -62,6 +63,7 @@ jobs:
             fi
           done
       - name: Run bot
+        id: bot
         run: |
           poetry run python main.py --mode live --loop-minutes 320 --interval-minutes 10
         env:
@@ -95,3 +97,10 @@ jobs:
             reports/postmortems/
           if-no-files-found: ignore
           retention-days: 90
+      - name: Start the next run
+        # Only after a run on main that reached its deadline normally: a run that
+        # crashed or spent its budget waits for the schedule instead of looping.
+        if: steps.bot.outcome == 'success' && steps.bot.outputs.restart == 'true' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X POST "repos/${{ github.repository }}/actions/workflows/run_bot_on_tournament.yaml/dispatches" -f ref=main
