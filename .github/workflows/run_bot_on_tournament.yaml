@@ -1,16 +1,20 @@
 name: Forecast on new AI tournament questions
 
+# One run stays up for about 5.5 hours and checks the seasonal tournament, MiniBench
+# and the Metaculus Cup for new questions every 10 minutes. Seasonal questions are open
+# for only about 3 hours, and GitHub often starts scheduled runs hours late, so the
+# schedule below only restarts the bot: while a run is going, the next one waits.
 on:
   workflow_dispatch:
   schedule:
-    - cron: "*/20 * * * *" # runs every 20 minutes. Make sure to skip already forecasted questions!
+    - cron: "*/20 * * * *"
 
 permissions:
   contents: read
   actions: read
 
-# The tournament and Metaculus Cup runs share one memory artifact, so they take turns:
-# two runs saving at once would drop one run's records.
+# Runs share one memory artifact, so they take turns: two runs saving at once would
+# drop one run's records.
 concurrency:
   group: bot-memory
   cancel-in-progress: false
@@ -18,7 +22,7 @@ concurrency:
 jobs:
   forecast_job:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 355
     steps:
       - name: Check out repository
         uses: actions/checkout@v6
@@ -59,7 +63,7 @@ jobs:
           done
       - name: Run bot
         run: |
-          poetry run python main.py
+          poetry run python main.py --mode live --loop-minutes 320 --interval-minutes 10
         env:
           METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}

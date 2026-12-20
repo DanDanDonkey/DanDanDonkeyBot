@@ -15,7 +15,7 @@ import logging
 import os
 import re
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from typing import Optional
 
 import numpy as np
@@ -88,6 +88,7 @@ def log_prediction(
     map_path: str | None,
     cost_usd: float | None = None,
     options: list[str] | None = None,
+    resolves_at: datetime | None = None,
 ) -> None:
     """prediction: float (binary), {option: p} (multiple choice) or
     [[percentile, value], ...] (numeric; dates as unix timestamps)."""
@@ -100,6 +101,7 @@ def log_prediction(
         "options": options,
         "map_path": map_path,
         "cost_usd": cost_usd,
+        "resolves_at": resolves_at.isoformat() if resolves_at else None,
         "resolution": None,
         "score": None,
         "reviewed": False,
@@ -168,13 +170,38 @@ def score(rec: dict, outcome) -> dict:
     return {"outcome_percentile": round(pit, 4), "in_90_range": 0.05 <= pit <= 0.95}
 
 
+# A record with no scheduled resolution time is re-checked at most this often.
+RECHECK_HOURS = 12
+
+
+def _due_for_check(rec: dict, now: datetime) -> bool:
+    """Only ask Metaculus about questions that could have resolved: each lookup takes a
+    few seconds, and checking every open forecast on every run grows without limit."""
+    def parse(value):
+        try:
+            t = datetime.fromisoformat(value)
+        except (TypeError, ValueError):
+            return None
+        return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
+
+    resolves_at = parse(rec.get("resolves_at"))
+    if resolves_at:
+        return resolves_at <= now
+    checked = parse(rec.get("checked_at"))
+    if checked:
+        return now - checked >= timedelta(hours=RECHECK_HOURS)
+    return True
+
+
 def refresh_resolutions(client, path: str | None = None) -> int:
     """Fill in Metaculus resolutions and scores. Returns how many records changed."""
     updated = 0
+    touched = False
+    now = datetime.now(timezone.utc)
     with _file_lock:
         records = _load_all(path)
         for rec in records:
-            if rec.get("resolution") is not None:
+            if rec.get("resolution") is not None or not _due_for_check(rec, now):
                 continue
             post_id = post_id_from_url(rec.get("question_url") or "")
             if post_id is None:
@@ -184,6 +211,10 @@ def refresh_resolutions(client, path: str | None = None) -> int:
             except Exception as e:
                 logger.warning(f"Could not refresh {rec.get('question_url')}: {e}")
                 continue
+            touched = True
+            rec["checked_at"] = now.isoformat()
+            if not rec.get("resolves_at") and getattr(question, "scheduled_resolution_time", None):
+                rec["resolves_at"] = question.scheduled_resolution_time.isoformat()
             status, value = _resolution_of(question, rec.get("question_type", "binary"))
             if status is None:
                 continue
@@ -198,7 +229,7 @@ def refresh_resolutions(client, path: str | None = None) -> int:
             rec["resolved_at"] = datetime.now(timezone.utc).isoformat()
             updated += 1
             logger.info(f"  Resolved {rec.get('question_url')}: {rec['resolution']} {rec.get('score')}")
-        if updated:
+        if updated or touched:
             _save_all(records, path)
     return updated
 

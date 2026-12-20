@@ -14,7 +14,7 @@ both come back empty, the question is skipped so no money goes on a blind foreca
 next tournament run tries it again.
 
 ```
-main.py          CLI (tournament / metaculus_cup / test_questions / postmortem)
+main.py          CLI (live / tournament / metaculus_cup / test_questions / postmortem)
 bot.py           ForecastBot adapter: research, then a map for every question type
 research.py      AskNews + web search, summarised into a brief with numbered sources
 cases.py         Past cases and base rates from Wikipedia
@@ -140,17 +140,21 @@ up by the next run.
 
 ```bash
 poetry run python main.py --mode test_questions   # one question of each type, no publishing
-poetry run python main.py                         # AI tournament + MiniBench
-poetry run python main.py --mode metaculus_cup
+poetry run python main.py --mode live             # check all three every 10 min for 320 min
+poetry run python main.py                         # one pass: seasonal tournament + MiniBench
+poetry run python main.py --mode metaculus_cup    # one pass: Metaculus Cup
 poetry run python main.py --mode postmortem       # refresh resolutions, write postmortems
 poetry run python -m unittest discover -s tests -t .
 ```
 
-`main.py` (tournament mode, every 20 minutes) forecasts new questions in the seasonal
-tournament and MiniBench once each. `--mode metaculus_cup` (every 2 days) does the same for the
-Metaculus Cup, which is practice for bots. Each run first reads the credit left on the
+The live workflow runs `--mode live`: one run stays up for about 5.5 hours and checks the
+seasonal tournament, MiniBench and the Metaculus Cup (practice for bots) for new questions every
+10 minutes, forecasting each question once. Seasonal questions are open for only about 3 hours,
+and GitHub often starts scheduled runs hours late, so the 20-minute schedule only restarts the
+bot; while a run is going, the next one waits. Each check first reads the credit left on the
 OpenRouter key and stops below a floor: $40 for the Cup (`CUP_CREDIT_FLOOR_USD`) and $5 for the
-tournaments (`TOURNAMENT_CREDIT_FLOOR_USD`), so the prize tournaments keep first call on the credit.
+tournaments (`TOURNAMENT_CREDIT_FLOOR_USD`), so the prize tournaments keep first call on the credit. Resolutions are looked up only for
+questions past their scheduled resolution time, so runs don't slow down as the log grows.
 
 `--mode test_questions` picks one open binary, numeric, multiple choice and date question from the
 bot-testing area, forecasts without publishing, and fails if any forecast had no research or fewer than 2 models answering. Every run writes `reports/summary.md` (with links to each map page),

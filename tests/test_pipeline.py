@@ -417,6 +417,62 @@ class CreditFloorTest(unittest.TestCase):
         self.assertFalse(main.credit_below_floor(None, "metaculus_cup"))
 
 
+class LiveLoopTest(unittest.TestCase):
+    def test_polls_until_the_deadline_and_stops_at_the_budget(self):
+        import main
+        clock = {"t": 0.0}
+        passes = []
+
+        def fake_pass(danbot, client, modes):
+            passes.append(modes)
+            return ["report"]
+
+        with mock.patch.object(main, "_forecast_pass", fake_pass), \
+             mock.patch.object(main, "save_summary_report", lambda r: None), \
+             mock.patch.object(main, "write_track_record", lambda: None), \
+             mock.patch.object(main.time, "monotonic", lambda: clock["t"]), \
+             mock.patch.object(main.time, "sleep", lambda s: clock.__setitem__("t", clock["t"] + s)):
+            llm_calls.RUN_COSTS.spent = 0.0
+            reports = main._live_loop(None, None, minutes=60, interval=10)
+            self.assertEqual(len(passes), 6)  # t = 0, 10, ..., 50 minutes
+            self.assertEqual(passes[0], ["tournament", "metaculus_cup"])
+            self.assertEqual(len(reports), 6)
+
+            passes.clear()
+            clock["t"] = 0.0
+            llm_calls.RUN_COSTS.spent = llm_calls.RUN_COSTS.limit
+            main._live_loop(None, None, minutes=60, interval=10)
+            self.assertEqual(len(passes), 1)
+        llm_calls.RUN_COSTS.spent = 0.0
+
+    def test_cup_skipped_below_its_floor_but_tournament_runs(self):
+        import main
+        from types import SimpleNamespace
+        seen = []
+
+        class FakeBot:
+            async def forecast_on_tournament(self, tid, return_exceptions=True):
+                seen.append(tid)
+                return []
+
+        client = SimpleNamespace(CURRENT_AI_COMPETITION_ID=1, CURRENT_MINIBENCH_ID="minibench",
+                                 CURRENT_METACULUS_CUP_ID=3)
+        with mock.patch.object(main, "log_key_credit", lambda: {"limit": 150, "limit_remaining": 20}):
+            main._forecast_pass(FakeBot(), client, ["tournament", "metaculus_cup"])
+        self.assertEqual(seen, [1, "minibench"])
+
+
+class ResolutionCheckTest(unittest.TestCase):
+    def test_only_due_questions_are_checked(self):
+        now = datetime(2027, 1, 10, tzinfo=timezone.utc)
+        due = postmortem._due_for_check
+        self.assertFalse(due({"resolves_at": "2027-02-01T00:00:00+00:00"}, now))
+        self.assertTrue(due({"resolves_at": "2027-01-01T00:00:00"}, now))  # naive counts as UTC
+        self.assertFalse(due({"checked_at": (now - timedelta(hours=2)).isoformat()}, now))
+        self.assertTrue(due({"checked_at": (now - timedelta(hours=13)).isoformat()}, now))
+        self.assertTrue(due({}, now))
+
+
 class CostTest(unittest.TestCase):
     def _usage(self, **extra):
         from types import SimpleNamespace
