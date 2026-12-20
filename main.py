@@ -195,10 +195,20 @@ def _live_loop(danbot: DanDanDonkeyBot, client: MetaculusClient, minutes: float,
             save_summary_report(reports)
             write_track_record()
         if time.monotonic() + interval * 60 >= deadline:
+            _signal_restart()
             break
         time.sleep(interval * 60)
     logger.info(f"Live run finished after {passes} passes")
     return reports
+
+
+def _signal_restart() -> None:
+    """Tell the workflow this run reached its deadline normally, so it starts the next.
+    A run that stops early (budget reached) doesn't, and waits for the schedule."""
+    out = os.environ.get("GITHUB_OUTPUT")
+    if out:
+        with open(out, "a") as f:
+            f.write("restart=true\n")
 
 
 ###############################################################################

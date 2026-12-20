@@ -150,8 +150,9 @@ poetry run python -m unittest discover -s tests -t .
 The live workflow runs `--mode live`: one run stays up for about 5.5 hours and checks the
 seasonal tournament, MiniBench and the Metaculus Cup (practice for bots) for new questions every
 10 minutes, forecasting each question once. Seasonal questions are open for only about 3 hours,
-and GitHub often starts scheduled runs hours late, so the 20-minute schedule only restarts the
-bot; while a run is going, the next one waits. Each check first reads the credit left on the
+and GitHub often starts scheduled runs hours late, so a run that reaches its deadline starts
+the next one itself, and the 20-minute schedule is only a backstop (for example after a run
+that spent its budget or crashed); while a run is going, the next one waits. Each check first reads the credit left on the
 OpenRouter key and stops below a floor: $40 for the Cup (`CUP_CREDIT_FLOOR_USD`) and $5 for the
 tournaments (`TOURNAMENT_CREDIT_FLOOR_USD`), so the prize tournaments keep first call on the credit. Resolutions are looked up only for
 questions past their scheduled resolution time, so runs don't slow down as the log grows.

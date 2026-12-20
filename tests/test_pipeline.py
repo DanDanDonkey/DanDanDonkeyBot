@@ -432,17 +432,23 @@ class LiveLoopTest(unittest.TestCase):
              mock.patch.object(main, "write_track_record", lambda: None), \
              mock.patch.object(main.time, "monotonic", lambda: clock["t"]), \
              mock.patch.object(main.time, "sleep", lambda s: clock.__setitem__("t", clock["t"] + s)):
-            llm_calls.RUN_COSTS.spent = 0.0
-            reports = main._live_loop(None, None, minutes=60, interval=10)
-            self.assertEqual(len(passes), 6)  # t = 0, 10, ..., 50 minutes
-            self.assertEqual(passes[0], ["tournament", "metaculus_cup"])
-            self.assertEqual(len(reports), 6)
+            out = os.path.join(tempfile.mkdtemp(), "github_output")
+            open(out, "w").close()
+            with mock.patch.dict(os.environ, {"GITHUB_OUTPUT": out}):
+                llm_calls.RUN_COSTS.spent = 0.0
+                reports = main._live_loop(None, None, minutes=60, interval=10)
+                self.assertEqual(len(passes), 6)  # t = 0, 10, ..., 50 minutes
+                self.assertEqual(passes[0], ["tournament", "metaculus_cup"])
+                self.assertEqual(len(reports), 6)
+                self.assertEqual(open(out).read(), "restart=true\n")  # deadline: start the next run
 
-            passes.clear()
-            clock["t"] = 0.0
-            llm_calls.RUN_COSTS.spent = llm_calls.RUN_COSTS.limit
-            main._live_loop(None, None, minutes=60, interval=10)
-            self.assertEqual(len(passes), 1)
+                open(out, "w").close()
+                passes.clear()
+                clock["t"] = 0.0
+                llm_calls.RUN_COSTS.spent = llm_calls.RUN_COSTS.limit
+                main._live_loop(None, None, minutes=60, interval=10)
+                self.assertEqual(len(passes), 1)
+                self.assertEqual(open(out).read(), "")  # budget spent: no restart
         llm_calls.RUN_COSTS.spent = 0.0
 
     def test_cup_skipped_below_its_floor_but_tournament_runs(self):
