@@ -101,6 +101,7 @@ class DanDanDonkeyBot(ForecastBot):
             map_path=fc.record.get("map_path"),
             cost_usd=fc.record.get("cost_usd"),
             options=options,
+            resolves_at=getattr(question, "scheduled_resolution_time", None),
         )
 
     async def _run_forecast_on_binary(
